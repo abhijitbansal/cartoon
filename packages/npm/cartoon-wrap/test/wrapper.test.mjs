@@ -17,7 +17,8 @@ const posix = process.platform !== "win32";
 // <tmp>/node_modules/cartoon-wrap/bin/cartoon.js + (optionally)
 // <tmp>/node_modules/<platform package>/bin/cartoon containing `script`.
 function layout(script, { mode = 0o755 } = {}) {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "cartoon-wrap-"));
+  // The real path: macOS's temp dir is a symlink, and node resolves it.
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "cartoon-wrap-")));
   const wrapDir = path.join(root, "node_modules", "cartoon-wrap", "bin");
   fs.mkdirSync(wrapDir, { recursive: true });
   fs.copyFileSync(WRAPPER, path.join(wrapDir, "cartoon.js"));

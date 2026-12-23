@@ -48,7 +48,7 @@ distro: old glibc, Alpine, `python:*` images. PyPI also ships an sdist, so
 `pip` builds from source (needs a Rust toolchain) where no wheel fits.
 
 `install.sh` puts the binary in `~/.local/bin` (override with
-`CARTOON_INSTALL_DIR`; pin a release with `CARTOON_VERSION=0.8.0`) after
+`CARTOON_INSTALL_DIR`; pin a release with `CARTOON_VERSION=0.8.1`) after
 checking it against the release's `SHA256SUMS`. Release tarballs also carry
 build provenance: `gh attestation verify cartoon-<target>.tar.gz -R
 abhijitbansal/cartoon`.
@@ -550,6 +550,15 @@ only; `cartoon doctor` lists them.
 Want another runner (`bun test`, `deno test`, ...)? See
 [CONTRIBUTING.md](../CONTRIBUTING.md): adapters are one trait impl plus
 fixtures.
+
+## Upgrading from 0.8.0
+
+0.8.1 changes no flags. Upgrade if you use the hook: it approves less than
+0.8.0 did, so a few commands now get the normal permission prompt, for
+example `uvx jest` and `pnpm test --filter @scope/pkg` (see
+[what the hook will not auto-approve](#what-the-hook-will-not-auto-approve)).
+When a command fails and the report has no failure to show, you now get the
+output instead of the report.
 
 ## Upgrading from 0.7
 
