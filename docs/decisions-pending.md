@@ -43,3 +43,4 @@ Parked during the 0.8 focus-and-hardening branch (`feat/0.8-focus-and-hardening`
 21. **Archive edge cases.** A truncated log still reads as "no matches"; a corrupt newest `meta.json` makes `--last` use the run before it (the CLI warns on stderr). Default: leave.
 22. **Split `src/adapters/swift_test.rs` and `src/adapters/cargo_test.rs`**, both well over 800 lines. Default: not split on this branch.
 23. **vitest message that quotes a summary divider and the next test's own `FAIL` header** can replace that test's details. Seen only with made-up output. Default: leave.
+24. **Harmless `cargo clippy --` arguments that now get the normal prompt:** `--cap-lints`, `--force-warn`, `-v` and comma lists such as `-D a,b`. Options: allow each / leave. Default: leave.

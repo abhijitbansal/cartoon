@@ -224,7 +224,10 @@ diagnostics table, XCTest's `Test Case ... passed/failed` protocol gets the
 test report (with Swift Testing issues in the same log), JUnit XML gets the
 test report. Parse-only, never changes the command, and the net-savings guard
 applies as always. A failed run is only turned into a report that shows a
-failure; otherwise its text is kept, because it says what went wrong.
+failure; otherwise its text is kept, because it says what went wrong. When a
+pipe (`xcodebuild ... | tee log`) or `cartoon ingest` lost the exit code, the
+log's own verdict is used: a `** ... FAILED **` banner, a failed suite or run,
+or a crash.
 
 ## `cartoon doctor`
 
@@ -443,6 +446,12 @@ Further limits, per tool:
   `gradle -I/-D/-P`, `mvn -s/-f`, `dotnet -p:` and the like. So is
   `pytest --pastebin`, which uploads output, and an `@file` argument to a
   tool that expands it, since the file can hold any of these flags.
+- `npm|pnpm|yarn|bun test` follow the pytest rules too, because the test
+  script may be pytest. They take no `@` argument at all, so
+  `pnpm test --filter @scope/pkg` gets the normal prompt.
+- After `cargo clippy --`, only `-D`, `-W`, `-A`, `-F` (or their long forms)
+  with one lint name, and `--no-deps`. Those arguments go to rustc, whose
+  other flags can choose the linker or load code.
 - xcodebuild is an allowlist: only the actions `test`,
   `test-without-building`, `build`, `build-for-testing` and `clean`, known
   build and test flags, and simulator or macOS destinations. Any mode switch

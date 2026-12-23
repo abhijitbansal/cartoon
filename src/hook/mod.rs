@@ -137,6 +137,9 @@
 //!     exactly: any other package spec ends eligibility.
 //!   - `@file` arguments, where the tool expands them, can hold any flag the
 //!     policies refuse, so they end eligibility too.
+//!   - The package managers' test script may be pytest, so their arguments
+//!     must pass the pytest policy and hold no `@` word.
+//!   - `cargo clippy -- <args>` goes to rustc: only lint levels may follow.
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::io::Read;
