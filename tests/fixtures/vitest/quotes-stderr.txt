@@ -1,0 +1,122 @@
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 4 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  quotes.test.js > first quotes a banner
+Error: cli output
+⎯⎯⎯ Failed Tests 1 ⎯⎯⎯
+end
+ ❯ quotes.test.js:5:9
+      3| // Messages that quote a vitest summary, in the first and in a later f…
+      4| test('first quotes a banner', () => {
+      5|   throw new Error(`cli output\n${R} Failed Tests 1 ${R}\nend`, { cause…
+       |         ^
+      6| });
+      7|
+
+Caused by: Error: ROOTCAUSE
+ ❯ quotes.test.js:5:73
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/4]⎯
+
+ FAIL  quotes.test.js > second quotes a whole summary
+Error: cli said
+⎯⎯⎯ Failed Suites 1 ⎯⎯⎯
+
+ FAIL  quotes.test.js
+Error: NESTED not real
+
+⎯⎯⎯[1/1]⎯⎯⎯
+
+end
+ ❯ quotes.test.js:9:9
+      7|
+      8| test('second quotes a whole summary', () => {
+      9|   throw new Error(`cli said\n${R} Failed Suites 1 ${R}\n\n FAIL  quote…
+       |         ^
+     10| });
+     11|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/4]⎯
+
+ FAIL  quotes.test.js > third quotes a divider
+Error: before
+⎯⎯⎯[1/2]⎯⎯⎯
+after
+ ❯ quotes.test.js:13:9
+     11|
+     12| test('third quotes a divider', () => {
+     13|   throw new Error(`before\n${R}[1/2]${R}\nafter`);
+       |         ^
+     14| });
+     15|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/4]⎯
+
+ FAIL  quotes.test.js > fourth
+AssertionError: expected { w: 'WANT4' } to deeply equal { w: 'GOT4' }
+
+- Expected
++ Received
+
+  {
+-   "w": "GOT4",
++   "w": "WANT4",
+  }
+
+ ❯ quotes.test.js:17:26
+     15|
+     16| test('fourth', () => {
+     17|   expect({ w: 'WANT4' }).toEqual({ w: 'GOT4' });
+       |                          ^
+     18| });
+     19|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/4]⎯
+
+⎯⎯⎯⎯⎯⎯ Unhandled Errors ⎯⎯⎯⎯⎯⎯
+
+Vitest caught 2 unhandled errors during the test run.
+This might cause false positive tests. Resolve unhandled errors to make sure your tests are not affected.
+
+⎯⎯⎯⎯⎯ Uncaught Exception ⎯⎯⎯⎯⎯
+Error: connect ECONNREFUSED 127.0.0.1:5432
+ ❯ Timeout._onTimeout unhandled.test.js:4:25
+      2|   setTimeout(() => {
+      3|     const detail = 'a property value long enough to take a line of its…
+      4|     throw Object.assign(new Error('connect ECONNREFUSED 127.0.0.1:5432…
+       |                         ^
+      5|       errno: -61, code: 'ECONNREFUSED', first: detail, second: detail,
+      6|     });
+ ❯ listOnTimeout node:internal/timers:608:17
+ ❯ process.processTimers node:internal/timers:543:7
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯
+Serialized Error: { errno: -61, code: 'ECONNREFUSED', first: 'a property value long enough to take a line of its own', second: 'a property value long enough to take a line of its own' }
+This error originated in "unhandled.test.js" test file. It doesn't mean the error was thrown inside the file itself, but while it was running.
+The last test to run before this error was "leaks two errors". This means either:
+- the error was thrown while Vitest was running this test, or
+- the error was thrown after the test completed, and this was the most recent test at that point.
+Caused by: Error: DEEP_CAUSE
+ ❯ Timeout._onTimeout unhandled.test.js:4:83
+ ❯ listOnTimeout node:internal/timers:608:17
+ ❯ process.processTimers node:internal/timers:543:7
+
+
+⎯⎯⎯⎯⎯ Uncaught Exception ⎯⎯⎯⎯⎯
+Error: SECOND_UNHANDLED
+ ❯ Timeout._onTimeout unhandled.test.js:9:11
+      7|   }, 0);
+      8|   setTimeout(() => {
+      9|     throw new Error('SECOND_UNHANDLED');
+       |           ^
+     10|   }, 1);
+     11|   await new Promise((done) => setTimeout(done, 20));
+ ❯ listOnTimeout node:internal/timers:608:17
+ ❯ process.processTimers node:internal/timers:543:7
+
+This error originated in "unhandled.test.js" test file. It doesn't mean the error was thrown inside the file itself, but while it was running.
+The last test to run before this error was "leaks two errors". This means either:
+- the error was thrown while Vitest was running this test, or
+- the error was thrown after the test completed, and this was the most recent test at that point.
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯
+
