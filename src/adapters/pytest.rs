@@ -457,10 +457,7 @@ impl FailedCases {
     /// rootdir, so either may have more leading parts than the other.
     fn find(&self, path: &str, node: &str) -> Option<&[roxmltree::NodeId]> {
         let mut path = path;
-        while let Some(rest) = path
-            .strip_prefix("../")
-            .or_else(|| path.strip_prefix("./"))
-        {
+        while let Some(rest) = path.strip_prefix("../").or_else(|| path.strip_prefix("./")) {
             path = rest;
         }
         let module = path.strip_suffix(".py")?.replace('/', ".");
@@ -822,7 +819,10 @@ mod tests {
             .iter()
             .map(|f| f.id.clone())
             .collect();
-        assert_eq!(labelled[0], "test_s.test_regions [regional check] (region='r1')");
+        assert_eq!(
+            labelled[0],
+            "test_s.test_regions [regional check] (region='r1')"
+        );
         assert_eq!(labelled[3], "test_s.TestZones.test_zones (zone='a - b')");
         assert_eq!(labelled[6], "test_s.Legacy.test_sub (n=2)");
         let headers_only: String = stdout
