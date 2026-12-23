@@ -114,7 +114,7 @@ const MAX_NAMES: usize = 10;
 const MAX_LOCS: usize = 10;
 /// The same for a group so large that every one of its rows repeats them.
 const MAX_WIDE_LOCS: usize = 3;
-/// Most cases an issue with unfamiliar text is spread over.
+/// Above this many candidates a group's lines are cut harder.
 const MAX_CANDIDATES: usize = 10;
 /// Last lines of a crashed XCTest case's output kept in its trace.
 const CRASH_TAIL_LINES: usize = 5;
@@ -370,7 +370,7 @@ fn is_display_name(name: &str) -> bool {
 }
 
 impl<'a> Owners<'a> {
-    fn new(issues: &[Issue], cases: &'a [XmlCase]) -> Self {
+    fn new(issues: &[Issue], cases: &'a [XmlCase], failed: &HashSet<String>) -> Self {
         let mut owners = Owners {
             sets: Vec::new(),
             of: vec![None; issues.len()],
@@ -379,7 +379,7 @@ impl<'a> Owners<'a> {
         };
         let matched = owners.match_messages(issues);
         owners.unfamiliar_from = owners.sets.len();
-        owners.match_names(issues, matched);
+        owners.match_names(issues, matched, failed);
         owners
     }
 
@@ -445,12 +445,12 @@ impl<'a> Owners<'a> {
     }
 
     /// An issue whose text no case holds goes to the cases it can still mean:
-    /// those of its name, or for a display name those no issue matched. Too
-    /// many to spread over, and it stays unowned.
-    fn match_names(&mut self, issues: &[Issue], matched: Vec<bool>) {
+    /// those of its name, or for a display name those no issue matched. Only
+    /// for a name the log says failed, as a test can print an issue line.
+    fn match_names(&mut self, issues: &[Issue], matched: Vec<bool>, failed: &HashSet<String>) {
         let mut known: HashMap<Option<&str>, Option<usize>> = HashMap::new();
         for (i, issue) in issues.iter().enumerate() {
-            if self.of[i].is_some() {
+            if self.of[i].is_some() || !failed.contains(&issue.name) {
                 continue;
             }
             let name = (!is_display_name(&issue.name)).then_some(issue.name.as_str());
@@ -463,11 +463,7 @@ impl<'a> Owners<'a> {
                             .filter(|&c| !matched[c] && !self.index.cases[c].msgs.is_empty())
                             .collect(),
                     };
-                    let set = if cases.len() > MAX_CANDIDATES {
-                        None
-                    } else {
-                        self.push(cases)
-                    };
+                    let set = self.push(cases);
                     known.insert(name, set);
                     set
                 }
@@ -511,11 +507,15 @@ fn comment_lines(issue: &Issue) -> usize {
         .count()
 }
 
-/// `expr → false` under `Expectation failed: expr` says nothing new.
+/// `expr → false` under `Expectation failed: expr` says nothing new, nor does
+/// the value of a `true` or `false` literal. An operand's value does.
 fn restates(line: &str, message: &str) -> bool {
-    line.rsplit_once(" → ").is_some_and(|(expression, value)| {
-        matches!(value, "false" | "()") && message.contains(expression.trim())
-    })
+    let condition = message.strip_prefix("Expectation failed: ");
+    line.rsplit_once(" \u{2192} ")
+        .is_some_and(|(expression, value)| {
+            matches!(value, "false" | "()")
+                && (Some(expression) == condition || matches!(expression, "false" | "true"))
+        })
 }
 
 fn value_lines(issue: &Issue) -> impl Iterator<Item = String> + '_ {
@@ -728,7 +728,7 @@ fn add_issues(
     cases: Option<&[XmlCase]>,
     failed: &HashSet<String>,
 ) {
-    let owners = Owners::new(issues, cases.unwrap_or_default());
+    let owners = Owners::new(issues, cases.unwrap_or_default(), failed);
     let mut rows: HashMap<String, usize> = HashMap::new();
     for (at, row) in report.failures.iter().enumerate() {
         rows.entry(row.id.clone()).or_insert(at);
@@ -1473,7 +1473,7 @@ mod tests {
         let xml: String = cases
             .iter()
             .map(|(class, name, msg)| {
-                let msg = msg.replace('"', "&quot;");
+                let msg = msg.replace('&', "&amp;").replace('"', "&quot;");
                 format!(r#"<testcase classname="{class}" name="{name}" time="0.001"><failure message="{msg}"/></testcase>"#)
             })
             .collect();
@@ -1573,6 +1573,47 @@ mod tests {
         let log = "✘ Suite S recorded an issue at T.swift:2:1: Caught error: setup\n✘ Suite S failed after 0.001 seconds with 1 issue.\n";
         let r = swift_testing_run(&[("M", "real()", "Expectation failed: x (error)")], log);
         assert!(r.failures.iter().any(|f| f.id == "S"), "{:#?}", r.failures);
+    }
+
+    #[test]
+    fn the_value_of_each_operand_is_kept() {
+        let log =
+            "✘ Test a() recorded an issue at T.swift:4:1: Expectation failed: ready && armed\n\
+                   ↳ ready && armed → false\n\
+                   ↳   ready → true\n\
+                   ↳   armed → false\n\
+                   ✘ Test a() failed after 0.001 seconds with 1 issue.\n";
+        let r = swift_testing_run(
+            &[("M", "a()", "Expectation failed: ready && armed (error)")],
+            log,
+        );
+        let trace = &row(&r, "M.a()").trace;
+        assert_eq!(
+            trace,
+            &["T.swift:4:1: ready → true", "T.swift:4:1: armed → false"]
+        );
+    }
+
+    #[test]
+    fn many_display_names_with_different_text_add_no_rows() {
+        let names: Vec<String> = (0..11).map(|i| format!("a{i}()")).collect();
+        let cases: Vec<(&str, &str, &str)> = names
+            .iter()
+            .map(|n| ("M", n.as_str(), "Caught error: XML (error)"))
+            .collect();
+        let log: String = (0..11)
+            .map(|i| {
+                issue_log(
+                    &format!("\"shown {i}\""),
+                    "T.swift:4:1",
+                    "Caught error: LOG",
+                )
+            })
+            .collect();
+        let r = swift_testing_run(&cases, &log);
+        assert_eq!((r.failed, r.failures.len()), (11, 11), "{:#?}", r.failures);
+        assert!(r.failures[0].msg.contains("Caught error: LOG"));
+        assert!(r.failures[0].msg.contains("Caught error: XML"));
     }
 
     #[test]
