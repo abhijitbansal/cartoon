@@ -489,6 +489,8 @@ struct Segment<'a> {
     result: Option<bool>,
     /// Tests marked `FAILED` as they ran.
     failed: Vec<&'a str>,
+    /// The report has a `---- name stdout ----` block, which libtest writes.
+    libtest: bool,
 }
 
 /// The segments of `stdout`, and the lines outside all of them.
@@ -513,6 +515,7 @@ fn segments(stdout: &str) -> (Vec<Segment<'_>>, Vec<&str>) {
             out.push(segment);
             in_report = false;
         } else if let Some(segment) = open.as_mut() {
+            segment.libtest |= in_report && line.starts_with("---- ");
             if let Some(name) = failed_line.captures(line).and_then(|c| c.get(1)) {
                 if !in_report {
                     segment.failed.push(name.as_str());
@@ -538,6 +541,8 @@ fn pair_score(run: &TestRun, segment: &Segment) -> Option<u64> {
     let hint = match (run.spec, run.status, segment.result) {
         (None, _, Some(false)) => false,
         (Some(_), None, Some(true)) => !run.printed_its_own(),
+        // libtest exits 101 after its result, which cargo gives no cause for.
+        (Some(_), Some(status), Some(true)) if segment.libtest && !is_crash(status) => return None,
         (Some(_), Some(status), result) => result.is_none() && is_crash(status),
         _ => return None,
     };
@@ -738,10 +743,17 @@ fn lost_tests(runs: &[TestRun], segments: &[Segment], alignment: &Alignment) -> 
         if segment.result.is_some() {
             continue;
         }
-        let target = owner
-            .and_then(|i| runs[i].spec)
+        let run = owner.map(|i| &runs[i]);
+        let target = run
+            .and_then(|r| r.spec)
             .map(|spec| format!(" (`{spec}`)"))
             .unwrap_or_default();
+        let ended = match run.and_then(|r| r.status) {
+            Some(status) if !is_crash(status) => {
+                format!("its test target exited with {status}")
+            }
+            _ => "its test binary died".to_string(),
+        };
         let mut seen = HashSet::new();
         for line in &segment.failed {
             let name = [" - should panic", " - compile fail", " - compile"]
@@ -749,9 +761,8 @@ fn lost_tests(runs: &[TestRun], segments: &[Segment], alignment: &Alignment) -> 
                 .find_map(|suffix| line.strip_suffix(suffix))
                 .unwrap_or(line);
             if seen.insert(name) {
-                let msg = format!(
-                    "failed before its test binary died, so its message was never printed{target}"
-                );
+                let msg =
+                    format!("failed before {ended}, so its message was never printed{target}");
                 out.push(unexplained(name.to_string(), msg, Vec::new()));
             }
         }
@@ -1424,6 +1435,39 @@ error: test failed, to rerun pass `--test b`
         let f = failure(&r, "(failed target 1)");
         assert!(f.msg.contains("--test own, --test b"), "{}", f.msg);
         assert!(f.trace.iter().any(|l| l.contains("OWNOUT reason")), "{f:?}");
+    }
+
+    #[test]
+    fn a_test_lost_to_an_ordinary_exit_is_not_blamed_on_a_death() {
+        let stdout = format!("{PASSED_ONE}\nrunning 2 tests\ntest t ... FAILED\ntest u ... ");
+        let stderr = "     Running tests/a.rs (target/debug/deps/a-1)
+     Running tests/b.rs (target/debug/deps/b-1)
+error: test failed, to rerun pass `--test b`
+
+Caused by:
+  process didn't exit successfully: `/t/b-1` (exit status: 3)
+";
+        let r = parse_test(&stdout, stderr);
+        let f = failure(&r, "t");
+        assert!(!f.msg.contains("died"), "{}", f.msg);
+        assert!(f.msg.contains("exit status: 3"), "{}", f.msg);
+    }
+
+    #[test]
+    fn a_noisy_libtest_target_keeps_its_result_beside_a_harness_that_exits() {
+        let stdout = "running 1 test\ntest t ... FAILED\n\nfailures:\n\n---- t stdout ----\nboom\n\nfailures:\n    t\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        let stderr = "     Running tests/a.rs (target/debug/deps/a-1)
+printed past the capture
+error: test failed, to rerun pass `--test a`
+     Running tests/h.rs (target/debug/deps/h-1)
+2 checks failed
+error: test failed, to rerun pass `--test h`
+
+Caused by:
+  process didn't exit successfully: `/t/h-1` (exit status: 1)
+";
+        let r = parse_test(stdout, stderr);
+        assert_eq!(ids(&r), ["t", "--test h"]);
     }
 
     #[test]
