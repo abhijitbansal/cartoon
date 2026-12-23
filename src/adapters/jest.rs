@@ -244,10 +244,22 @@ pub fn parse_json_detailed(
         }
         // A suite that failed with no failed test never ran its tests
         // (missing module, syntax error, a throwing hook): its `message` is
-        // the only record of why, and it counts as a failure.
-        if file.status == "failed" && !any_failed {
-            suite_failures += 1;
-            failures.push(suite_failure(file));
+        // the only record of why, and it counts as a failure. Beside failed
+        // tests, that record is its `Test suite failed to run` section (a
+        // throwing `afterAll`).
+        if file.status == "failed" {
+            let message = strip_ansi(&file.message);
+            let section = if any_failed {
+                message
+                    .find("\u{25cf} Test suite failed to run")
+                    .map(|at| &message[at..])
+            } else {
+                Some(message.as_str())
+            };
+            if let Some(section) = section {
+                suite_failures += 1;
+                failures.push(suite_failure(&file.name, section));
+            }
         }
     }
     let mut failed = root.failed + suite_failures;
@@ -345,8 +357,7 @@ fn error_trace(file: &JestFile, a: &JestAssert, details: &[ErrorDetail]) -> Vec<
     out
 }
 
-fn suite_failure(file: &JestFile) -> Failure {
-    let clean = strip_ansi(&file.message);
+fn suite_failure(name: &str, clean: &str) -> Failure {
     // jest leads with `● Test suite failed to run`; the first line after
     // it is the actual error.
     let msg = clean
@@ -355,12 +366,12 @@ fn suite_failure(file: &JestFile) -> Failure {
         .find(|l| !l.is_empty() && !l.starts_with('\u{25cf}'))
         .unwrap_or("test suite failed to run")
         .to_string();
-    let trace: Vec<String> = trim_trace(&clean)
+    let trace: Vec<String> = trim_trace(clean)
         .into_iter()
         .filter(|l| !l.starts_with('\u{25cf}') && *l != msg)
         .collect();
     Failure {
-        id: file.name.clone(),
+        id: name.into(),
         loc: String::new(),
         msg,
         trace,
@@ -553,6 +564,30 @@ mod tests {
             assert!(out.contains(want), "missing {want}; got:\n{out}");
         }
         assert!(!out.contains("node_modules"), "got:\n{out}");
+    }
+
+    #[test]
+    fn a_suite_error_beside_failed_tests_is_reported() {
+        // Real jest 30: a throwing `afterAll` in a file with a failing test
+        // is only in the file's `message`.
+        let r = parse_json(&fixture("after-all.json")).unwrap();
+        assert_eq!((r.total, r.passed, r.failed), (2, 1, 2));
+        let hook = r
+            .failures
+            .iter()
+            .find(|f| f.id.ends_with("h.test.js"))
+            .expect("afterAll error reported");
+        assert_eq!(hook.msg, "afterAll exploded");
+        assert!(
+            hook.trace.iter().any(|l| l.contains("h.test.js:1:24")),
+            "{:?}",
+            hook.trace
+        );
+        assert!(
+            !hook.trace.iter().any(|l| l.contains("Expected: 2")),
+            "{:?}",
+            hook.trace
+        );
     }
 
     #[test]
