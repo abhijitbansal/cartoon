@@ -1,7 +1,7 @@
 //! Per-tool argument policy for the hook: which arguments may ride along
 //! on an auto-approved rewrite. Every check here fails closed: a hit means
 //! no rewrite, and the command goes through the normal permission prompt.
-use super::{basename, env_assignment_name, RUNNERS};
+use super::{env_assignment_name, RUNNERS};
 
 /// How one tool spells the options that load code, config or a toolchain
 /// from a path (or set properties that can), so `tool_args_ok` catches every
@@ -97,6 +97,10 @@ const JS_LONG_CONTAINS: &[&str] = &[
     "prettier",
     "haste",
     "pool",
+    // node flags for the workers (can carry inline code), and the
+    // typecheck executable.
+    "execargv",
+    "checker",
 ];
 
 fn js_builtin_reporter(v: &str) -> bool {
@@ -234,6 +238,8 @@ const ARG_POLICIES: &[ArgPolicy] = &[
             "covconfig",
             "tx",
             "rsyncdir",
+            // Uploads the test output to a public paste service.
+            "pastebin",
         ],
         short: &["p", "c", "o"],
         bundled: true,
@@ -520,9 +526,7 @@ const MAKE_NUMERIC_FLAGS: &[&str] = &["-j", "--jobs", "-l", "--load-average", "-
 /// arguments against `tool_args_ok`.
 pub(super) fn args_ok(base: &str, rest: &[&str]) -> bool {
     if RUNNERS.contains(&base) {
-        return rest
-            .split_first()
-            .is_some_and(|(t, r)| tool_args_ok(basename(t), r));
+        return rest.split_first().is_some_and(|(t, r)| tool_args_ok(t, r));
     }
     let module = if base.starts_with("python") {
         rest.get(1..) // past `-m`
