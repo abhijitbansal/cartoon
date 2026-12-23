@@ -373,7 +373,8 @@ fn location(frame: &str) -> Option<&str> {
     let at = at
         .strip_suffix(')')
         .map_or(at, |inner| inner.rsplit('(').next().unwrap_or(inner));
-    Some(at.rsplit(['/', '\\']).next().unwrap_or(at))
+    // A printed frame puts the function name before a bare file name.
+    Some(at.rsplit(['/', '\\', ' ']).next().unwrap_or(at))
 }
 
 fn entry(at: (usize, usize, usize), message: &str) -> Entry {
@@ -1051,6 +1052,14 @@ mod tests {
         let json = r#"{"numTotalTests":1,"numPassedTests":0,"numFailedTests":1,"startTime":0,"testResults":[{"name":"/p/a.test.js","status":"failed","message":"  \u25cf t\n\n    Expected: \"\u25cf Test suite failed to run\"\n    \u25cf Test suite failed to run\n","assertionResults":[{"fullName":"t","status":"failed","failureMessages":["Error: Expected: \"\u25cf Test suite failed to run\"\n    at /p/a.test.js:1:1"]}]}]}"#;
         let r = parse_json(json).unwrap();
         assert_eq!((r.failed, r.failures.len()), (1, 1), "{:?}", r.failures);
+    }
+
+    #[test]
+    fn a_printed_frame_and_a_stack_frame_give_one_location() {
+        // Vitest prints `❯ helper util.js:3:9`, the JSON stack keeps parens.
+        assert_eq!(location("at helper util.js:3:9"), Some("util.js:3:9"));
+        assert_eq!(location("at helper (/p/util.js:3:9)"), Some("util.js:3:9"));
+        assert_eq!(location("at /p/util.js:3:9"), Some("util.js:3:9"));
     }
 
     #[test]
