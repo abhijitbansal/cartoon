@@ -1,7 +1,7 @@
 //! Per-tool argument policy for the hook: which arguments may ride along
 //! on an auto-approved rewrite. Every check here fails closed: a hit means
 //! no rewrite, and the command goes through the normal permission prompt.
-use super::{env_assignment_name, RUNNERS};
+use super::{env_assignment_name, is_python, RUNNERS};
 
 /// How one tool spells the options that load code, config or a toolchain
 /// from a path (or set properties that can), so `tool_args_ok` catches every
@@ -65,6 +65,13 @@ const JS_LONG: &[&str] = &[
     "call",
     "scriptshell",
     "nodeoptions",
+    // The test script behind `npm test --` may be pytest.
+    "pastebin",
+];
+/// Tools that expand `@file` into arguments, and the package managers whose
+/// test script may run one.
+const ARG_FILE_TOOLS: &[&str] = &[
+    "pytest", "mypy", "ruff", "tsc", "npm", "pnpm", "yarn", "bun",
 ];
 const JS_LONG_CONTAINS: &[&str] = &[
     "config",
@@ -528,7 +535,7 @@ pub(super) fn args_ok(base: &str, rest: &[&str]) -> bool {
     if RUNNERS.contains(&base) {
         return rest.split_first().is_some_and(|(t, r)| tool_args_ok(t, r));
     }
-    let module = if base.starts_with("python") {
+    let module = if is_python(base) {
         rest.get(1..) // past `-m`
     } else if base == "-m" || base == "--module" {
         Some(rest)
@@ -571,7 +578,9 @@ pub(super) fn tool_args_ok(tool: &str, args: &[&str]) -> bool {
         "xcodebuild" => xcodebuild_args_ok(args),
         _ => true,
     };
+    let has_arg_file = ARG_FILE_TOOLS.contains(&tool) && args.iter().any(|a| a.starts_with('@'));
     special
+        && !has_arg_file
         && targets_ok(tool, args)
         && !watch_mode(tool, args)
         && ARG_POLICIES

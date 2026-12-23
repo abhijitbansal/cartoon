@@ -133,8 +133,10 @@
 //!     PYTEST_ADDOPTS (injects arbitrary flags, e.g. `-p evil`), DEVELOPER_DIR,
 //!     ... change what executes, so they end eligibility.
 //!   - `npx`/`bunx`/`pnpx` launch only the JS tools in `RUNNER_TOOLS`, and
-//!     `uvx`/`uv tool run` only allowlisted ones, named exactly: a package
-//!     spec with an owner, scope, host or URL ends eligibility.
+//!     `uvx`/`uv tool run` only those in `UVX_TOOLS`. The name must match
+//!     exactly: any other package spec ends eligibility.
+//!   - `@file` arguments, where the tool expands them, can hold any flag the
+//!     policies refuse, so they end eligibility too.
 use anyhow::{bail, Result};
 use serde_json::{json, Value};
 use std::io::Read;
@@ -189,6 +191,12 @@ pub const SUBCOMMAND: &[(&str, &[&str])] = &[
 /// auto-wrapped. Deliberately not the whole ALWAYS list: `npx pytest` is not
 /// something a vetted dev loop does.
 pub const RUNNER_TOOLS: &[&str] = &["jest", "vitest", "tsc", "eslint"];
+
+/// Tools `uvx` / `uv tool run` may launch and still be auto-wrapped. The word
+/// after `uvx` names a PyPI package, which is installed and run, so only
+/// tools published there under their own name qualify: not `jest`, `make` or
+/// a launcher like `npx`, and no interpreter.
+pub const UVX_TOOLS: &[&str] = &["pytest", "ruff", "mypy", "pre-commit"];
 
 /// `NAME=value` prefixes the hook may skip past. Anything else that looks
 /// like an assignment makes the whole command ineligible: PATH, LD_PRELOAD,
@@ -869,7 +877,8 @@ fn paths_ok(toks: &[&str], root: Option<&Path>) -> bool {
             .all(|(at, _)| {
                 let p = &t[at..];
                 let p = &p[..p.find([':', ',', ' ']).unwrap_or(p.len())];
-                root.is_some_and(|r| Path::new(p).starts_with(r))
+                // Everything is under `/`, so it is not a project root.
+                root.is_some_and(|r| r.parent().is_some() && Path::new(p).starts_with(r))
             })
     })
 }
@@ -886,6 +895,13 @@ fn matches_wrap_script(first: &str, next: Option<&str>, wrap_scripts: &[String])
         _ => first,
     };
     wrap_scripts.iter().any(|s| basename(s) == basename(target))
+}
+
+/// `python`, `python3`, `python3.12`: an interpreter, not merely a name that
+/// starts like one (`python-foo`).
+fn is_python(base: &str) -> bool {
+    base.strip_prefix("python")
+        .is_some_and(|v| v.chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
 fn is_noisy(base: &str, rest: &[&str]) -> bool {
@@ -914,7 +930,7 @@ fn is_noisy(base: &str, rest: &[&str]) -> bool {
     }
     // python -m pytest / unittest, never `-m <any module>` (`pip install`,
     // `http.server`).
-    if base.starts_with("python") {
+    if is_python(base) {
         return next == Some("-m") && matches!(rest.get(1), Some(&"pytest" | &"unittest"));
     }
     // uv's own module form after the prefix is stripped: `-m pytest`.
@@ -962,9 +978,11 @@ fn uv_wraps_noisy(argv: &[String]) -> bool {
         return false;
     };
     let base = basename(cmd);
-    // `uvx` / `uv tool run` take a package spec, not a path: only the plain
-    // tool name will do. `uv run` takes a command, so a project path is fine.
-    if next(1) != Some("run") && base != *cmd {
+    // `uvx` / `uv tool run` take a package spec: only the exact name of a
+    // known tool will do. `uv run` takes a command, so a project path is
+    // fine, but it also runs a script straight from a URL.
+    let is_uv_run = base0 == "uv" && next(1) == Some("run");
+    if (!is_uv_run && !UVX_TOOLS.contains(cmd)) || cmd.contains("://") {
         return false;
     }
     if has_mutating_token(base, args) {
@@ -2392,10 +2410,36 @@ mod tests {
             "uvx owner/pytest",
             "uvx git+https://example.com/owner/pytest",
             "uv tool run owner/pytest",
+            // Any other package name, however it starts.
+            "uvx python-other -m pytest",
+            "uvx -- python-other -m pytest",
+            "uvx python-other@1.0 -m pytest",
+            "uv tool run python-other -m unittest",
+            "CI=1 uvx python-other -m pytest",
+            "uvx python-other -m pytest 2>&1 | tail -5",
+            // The npm runner, or a tool that does not come from PyPI.
+            "uvx npx jest",
+            "uvx jest",
+            "uvx make",
+            "uvx cargo test",
+            "uvx npm test",
+            "python-other -m pytest",
+            "uv run python-other -m pytest",
+            "uv run https://example.com/pytest",
         ] {
             assert!(wrap_command(cmd).is_none(), "{cmd}");
         }
-        for cmd in ["npx jest", "bunx eslint .", "uvx pytest", "uv run pytest"] {
+        for cmd in [
+            "npx jest",
+            "bunx eslint .",
+            "uvx pytest",
+            "uvx ruff check src",
+            "uv tool run mypy src",
+            "uv run pytest",
+            "uv run python -m pytest",
+            "python3 -m pytest",
+            "python3.12 -m unittest",
+        ] {
             assert!(wrap_command(cmd).is_some(), "{cmd}");
         }
     }
@@ -2410,6 +2454,13 @@ mod tests {
             "npx vitest run --execArgv x",
             "vitest run --typecheck.checker=x",
             "npm test -- --execArgv=x",
+            "npm test -- --pastebin=all",
+            // An argument file can carry any of these flags.
+            "pytest @args.txt",
+            "uv run pytest @/tmp/args.txt",
+            "python -m pytest @args.txt",
+            "mypy @args.txt",
+            "npx tsc @args.txt",
         ] {
             assert!(wrap_command(cmd).is_none(), "{cmd}");
         }
