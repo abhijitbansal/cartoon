@@ -1,0 +1,75 @@
+<?xml version="1.0" encoding="utf-8"?><testsuites name="pytest tests"><testsuite name="pytest" errors="1" failures="9" skipped="0" tests="14" time="0.030" timestamp="2026-12-22T20:11:07.833125-05:00" hostname="host"><testcase classname="test_s" name="test_regions" time="0.024"><failure message="AssertionError: odd 1&#10;assert (1 % 2) == 0">subtests = &lt;_pytest.subtests.Subtests object at 0x106a43a10&gt;
+
+    def test_regions(subtests):
+        for i in range(6):
+            with subtests.test("regional check", region=f"r{i}"):
+&gt;               assert i % 2 == 0, f"odd {i}"
+E               AssertionError: odd 1
+E               assert (1 % 2) == 0
+
+test_s.py:9: AssertionError</failure><failure message="AssertionError: odd 3&#10;assert (3 % 2) == 0">subtests = &lt;_pytest.subtests.Subtests object at 0x106a43a10&gt;
+
+    def test_regions(subtests):
+        for i in range(6):
+            with subtests.test("regional check", region=f"r{i}"):
+&gt;               assert i % 2 == 0, f"odd {i}"
+E               AssertionError: odd 3
+E               assert (3 % 2) == 0
+
+test_s.py:9: AssertionError</failure><failure message="AssertionError: odd 5&#10;assert (5 % 2) == 0">subtests = &lt;_pytest.subtests.Subtests object at 0x106a43a10&gt;
+
+    def test_regions(subtests):
+        for i in range(6):
+            with subtests.test("regional check", region=f"r{i}"):
+&gt;               assert i % 2 == 0, f"odd {i}"
+E               AssertionError: odd 5
+E               assert (5 % 2) == 0
+
+test_s.py:9: AssertionError</failure><failure message="contains 3 failed subtests">contains 3 failed subtests</failure></testcase><testcase classname="test_s.TestZones" name="test_zones" time="0.003"><failure message="AssertionError: zone down&#10;assert False">self = &lt;test_s.TestZones object at 0x106a423d0&gt;
+subtests = &lt;_pytest.subtests.Subtests object at 0x106a2ac90&gt;
+
+    def test_zones(self, subtests):
+        with subtests.test(zone="a - b"):
+&gt;           assert False, "zone down"
+E           AssertionError: zone down
+E           assert False
+
+test_s.py:15: AssertionError</failure><failure message="RuntimeError: parent broke too">self = &lt;test_s.TestZones object at 0x106a423d0&gt;
+subtests = &lt;_pytest.subtests.Subtests object at 0x106a2ac90&gt;
+
+    def test_zones(self, subtests):
+        with subtests.test(zone="a - b"):
+            assert False, "zone down"
+&gt;       raise RuntimeError("parent broke too")
+E       RuntimeError: parent broke too
+
+test_s.py:16: RuntimeError</failure></testcase><testcase classname="test_s.Legacy" name="test_sub" time="0.002"><failure message="AssertionError: 1 != 0">self = &lt;test_s.Legacy testMethod=test_sub&gt;
+
+    def test_sub(self):
+        for n in (1, 2):
+            with self.subTest(n=n):
+&gt;               self.assertEqual(n, 0)
+E               AssertionError: 1 != 0
+
+test_s.py:23: AssertionError</failure><failure message="AssertionError: 2 != 0">self = &lt;test_s.Legacy testMethod=test_sub&gt;
+
+    def test_sub(self):
+        for n in (1, 2):
+            with self.subTest(n=n):
+&gt;               self.assertEqual(n, 0)
+E               AssertionError: 2 != 0
+
+test_s.py:23: AssertionError</failure></testcase><testcase classname="test_s" name="test_teardown" time="0.000"><failure message="AssertionError: body failed&#10;assert False">leaky = None
+
+    def test_teardown(leaky):
+&gt;       assert False, "body failed"
+E       AssertionError: body failed
+E       assert False
+
+test_s.py:33: AssertionError</failure></testcase><testcase classname="test_s" name="test_teardown" time="0.000"><error message="failed on teardown with &quot;OSError: teardown failed&quot;">@pytest.fixture
+    def leaky():
+        yield
+&gt;       raise OSError("teardown failed")
+E       OSError: teardown failed
+
+test_s.py:29: OSError</error></testcase><testcase classname="test_s" name="test_plain" time="0.000" /></testsuite></testsuites>

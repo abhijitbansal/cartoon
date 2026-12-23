@@ -3,6 +3,7 @@ use super::{basename, is_python_module, Adapter, ParseOutcome, Prepared};
 use crate::runner::Captured;
 use anyhow::{Context, Result};
 use regex::Regex;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -235,14 +236,20 @@ fn parse_junit_with(xml: &str, runner: &'static str, stdout: &str) -> Result<Tes
     }
     let (mut total, mut passed, mut failed, mut skipped) = (0u64, 0u64, 0u64, 0u64);
     let mut failures = Vec::new();
+    let mut labels_by_case = if runner == "pytest" {
+        subtest_labels(&stdout, &doc)
+    } else {
+        HashMap::new()
+    };
+    let mut seen = HashSet::new();
     for case in doc.descendants().filter(|n| n.has_tag_name("testcase")) {
         // `pytest.exit()` mid-run leaves a bare `<testcase time="0.000" />`
         // for the interrupted test: not a test that passed.
         let Some(name) = case.attribute("name") else {
             continue;
         };
-        total += 1;
         let file = case.attribute("file").unwrap_or("");
+        let first_of_test = seen.insert((file, case.attribute("classname"), name));
         let line = case
             .attribute("line")
             .and_then(|l| l.parse::<i64>().ok())
@@ -264,19 +271,20 @@ fn parse_junit_with(xml: &str, runner: &'static str, stdout: &str) -> Result<Tes
         } else if fail_nodes.len() > 1 {
             fail_nodes.retain(|n| !is_subtest_total(n.attribute("message").unwrap_or("")));
         }
+        // `total` counts tests, as pytest does: a subtest is a row, not a
+        // test, and a failed test's teardown error arrives as a second
+        // testcase. So `passed + failed + skipped` can exceed `total`, while
+        // `failed` stays equal to the rows shown.
+        if first_of_test || !(runner == "pytest" && is_teardown_error(&fail_nodes)) {
+            total += 1;
+        }
         if !fail_nodes.is_empty() {
-            let rows = fail_nodes.len() as u64;
-            failed += rows;
-            total += rows - 1;
+            failed += fail_nodes.len() as u64;
             let loc = match line {
                 Some(l) if !file.is_empty() => format!("{file}:{l}"),
                 _ => file.to_string(),
             };
-            let mut labels = if runner == "pytest" {
-                subtest_labels(&stdout, &doc, case)
-            } else {
-                Vec::new()
-            };
+            let mut labels = labels_by_case.remove(&case.id()).unwrap_or_default();
             // Subtests report before their test, so labels go to the first
             // `<failure>` elements. More labels than those: not these rows'.
             let failure_count = fail_nodes
@@ -374,61 +382,165 @@ fn test_classes<'a>(case: roxmltree::Node<'a, '_>) -> &'a str {
         .map_or("", |c| c.trim_start_matches('.'))
 }
 
-/// The `[msg] (k=v)` of each failed subtest of `case`, in run order: from
+fn is_teardown_error(fail_nodes: &[roxmltree::Node]) -> bool {
+    !fail_nodes.is_empty()
+        && fail_nodes.iter().all(|n| {
+            n.has_tag_name("error")
+                && n.attribute("message")
+                    .is_some_and(|m| m.starts_with("failed on teardown"))
+        })
+}
+
+/// Testcases with a `<failure>`, keyed by the dotted ids pytest's terminal
+/// report can name them by. Built once: a run can have thousands of both.
+#[derive(Default)]
+struct FailedCases {
+    /// `classname.name`.
+    by_id: HashMap<String, Vec<roxmltree::NodeId>>,
+    /// A `classname.name` missing leading parts → the one full id ending so,
+    /// `None` when several do.
+    by_tail: HashMap<String, Option<String>>,
+    /// `Class.name`, as a section header prints it.
+    by_domain: HashMap<String, Vec<roxmltree::NodeId>>,
+}
+
+impl FailedCases {
+    fn index(doc: &roxmltree::Document) -> Self {
+        let mut cases = Self::default();
+        let failed = doc.descendants().filter(|n| {
+            n.has_tag_name("testcase") && n.children().any(|c| c.has_tag_name("failure"))
+        });
+        for case in failed {
+            let (Some(classname), Some(name)) =
+                (case.attribute("classname"), case.attribute("name"))
+            else {
+                continue;
+            };
+            let id = format!("{classname}.{name}");
+            let tails: Vec<String> = classname
+                .match_indices('.')
+                .map(|(i, _)| format!("{}.{name}", &classname[i + 1..]))
+                .collect();
+            for tail in &tails {
+                cases
+                    .by_tail
+                    .entry(tail.clone())
+                    .and_modify(|full| {
+                        if full.as_deref() != Some(id.as_str()) {
+                            *full = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(id.clone()));
+            }
+            // With a `file` the module is known, so the classes are exact.
+            // Without one (xunit2) any tail of the classname may be them.
+            let domains = if case.attribute("file").is_some() {
+                let classes = test_classes(case);
+                if classes.is_empty() {
+                    vec![name.to_string()]
+                } else {
+                    vec![format!("{classes}.{name}")]
+                }
+            } else {
+                tails.into_iter().chain([name.to_string()]).collect()
+            };
+            for domain in domains {
+                cases.by_domain.entry(domain).or_default().push(case.id());
+            }
+            cases.by_id.entry(id).or_default().push(case.id());
+        }
+        cases
+    }
+
+    /// The testcases a `path::Class::name` node id stands for. The path is
+    /// relative to the working directory and the classname to pytest's
+    /// rootdir, so either may have more leading parts than the other.
+    fn find(&self, path: &str, node: &str) -> Option<&[roxmltree::NodeId]> {
+        let mut path = path;
+        while let Some(rest) = path
+            .strip_prefix("../")
+            .or_else(|| path.strip_prefix("./"))
+        {
+            path = rest;
+        }
+        let module = path.strip_suffix(".py")?.replace('/', ".");
+        // Parameters are copied as they are: they may hold `::` themselves.
+        let (names, params) = node.split_at(node.find('[').unwrap_or(node.len()));
+        let id = format!("{module}.{}{params}", names.replace("::", "."));
+        let found = self.by_id.get(&id).or_else(|| {
+            let full = self.by_tail.get(&id)?.as_ref()?;
+            self.by_id.get(full)
+        });
+        found
+            .or_else(|| {
+                id[..module.len()]
+                    .match_indices('.')
+                    .find_map(|(i, _)| self.by_id.get(&id[i + 1..]))
+            })
+            .map(Vec::as_slice)
+    }
+
+    /// Splits `[msg] (k=v) path::Class::name - error` into its label and the
+    /// testcases it names. Labels hold spaces, `::` and ` - ` too.
+    fn summary_line<'l>(&self, line: &'l str) -> Option<(&'l str, &[roxmltree::NodeId])> {
+        line.match_indices("::").find_map(|(i, _)| {
+            let start = line[..i].rfind(' ')?;
+            let path = &line[start + 1..i];
+            let rest = &line[i + 2..];
+            rest.match_indices(" - ")
+                .map(|(end, _)| end)
+                .chain([rest.len()])
+                .find_map(|end| self.find(path, &rest[..end]))
+                .map(|cases| (line[..start].trim(), cases))
+        })
+    }
+}
+
+/// The `[msg] (k=v)` of each testcase's failed subtests, in run order: from
 /// the `SUBFAILED… path::test` summary lines, or, when the run printed none
 /// (`-rs`), from the `___ test [msg] (k=v) ___` section headers.
-fn subtest_labels(stdout: &str, doc: &roxmltree::Document, case: roxmltree::Node) -> Vec<String> {
-    let file = case.attribute("file").unwrap_or("");
-    let name = case.attribute("name").unwrap_or("");
-    let classes = test_classes(case);
-    let node = if classes.is_empty() {
-        format!("::{name}")
-    } else {
-        format!("::{}::{name}", classes.replace('.', "::"))
-    };
-    let summary: Vec<&str> = stdout
-        .lines()
-        .filter_map(|l| l.trim_end().strip_prefix("SUBFAILED"))
-        .collect();
-    if !summary.is_empty() {
-        return summary
-            .iter()
-            .filter_map(|line| {
-                line.match_indices(&node).find_map(|(i, _)| {
-                    let after = &line[i + node.len()..];
-                    let (label, path) = line[..i].rsplit_once(' ')?;
-                    let same_file = file == path
-                        || file.ends_with(&format!("/{path}"))
-                        || path.ends_with(&format!("/{file}"));
-                    (same_file && (after.is_empty() || after.starts_with(" - ")))
-                        .then(|| label.trim().to_string())
-                })
-            })
-            .collect();
+fn subtest_labels(
+    stdout: &str,
+    doc: &roxmltree::Document,
+) -> HashMap<roxmltree::NodeId, Vec<String>> {
+    let cases = FailedCases::index(doc);
+    let mut labels: HashMap<roxmltree::NodeId, Vec<String>> = HashMap::new();
+    let mut has_summary = false;
+    for line in stdout.lines() {
+        let Some(line) = line.trim_end().strip_prefix("SUBFAILED") else {
+            continue;
+        };
+        has_summary = true;
+        if let Some((label, ids)) = cases.summary_line(line) {
+            for id in ids {
+                labels.entry(*id).or_default().push(label.to_string());
+            }
+        }
     }
-    // Headers name no file: use them only when one testcase has this name.
-    let namesakes = doc
-        .descendants()
-        .filter(|n| n.has_tag_name("testcase") && n.children().any(|c| c.has_tag_name("failure")))
-        .filter(|n| n.attribute("name") == Some(name) && test_classes(*n) == classes)
-        .count();
-    if namesakes != 1 {
-        return Vec::new();
+    if has_summary {
+        return labels;
     }
-    let domain = if classes.is_empty() {
-        format!("{name} ")
-    } else {
-        format!("{classes}.{name} ")
-    };
-    stdout
-        .lines()
-        .filter_map(|l| {
-            let title = l.trim_end().strip_prefix('_')?.trim_start_matches('_');
-            let title = title.trim_end_matches('_').trim();
-            let label = title.strip_prefix(&domain)?;
-            label.starts_with(['[', '(']).then(|| label.to_string())
-        })
-        .collect()
+    for line in stdout.lines() {
+        let Some(title) = line.trim_end().strip_prefix('_') else {
+            continue;
+        };
+        let title = title.trim_matches('_').trim();
+        // Headers name no file: use one only when one testcase answers to it.
+        let named = title.match_indices(' ').find_map(|(i, _)| {
+            let label = &title[i + 1..];
+            if !label.starts_with(['[', '(']) {
+                return None;
+            }
+            match cases.by_domain.get(&title[..i])?.as_slice() {
+                [id] => Some((*id, label)),
+                _ => None,
+            }
+        });
+        if let Some((id, label)) = named {
+            labels.entry(id).or_default().push(label.to_string());
+        }
+    }
+    labels
 }
 
 /// `SyntaxError: …`, `ModuleNotFoundError: …`, `pkg.CustomException: …`.
@@ -621,9 +733,13 @@ mod tests {
     /// Real pytest 9: built-in `subtests` (one also with a failure of the
     /// parent test), `unittest` subTests and a teardown error.
     fn subtests_run(stdout: &str) -> crate::adapters::report::TestReport {
+        subtests_run_of("subtests.xml", stdout)
+    }
+
+    fn subtests_run_of(fixture: &str, stdout: &str) -> crate::adapters::report::TestReport {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.xml");
-        std::fs::write(&path, fixture_text("subtests.xml")).unwrap();
+        std::fs::write(&path, fixture_text(fixture)).unwrap();
         let prepared = Pytest.prepare(vec![
             "pytest".into(),
             format!("--junitxml={}", path.display()),
@@ -677,8 +793,9 @@ mod tests {
         let r = subtests_run(&fixture_text("subtests.stdout.txt"));
         assert_eq!(rows(&r), SUBTEST_ROWS);
         assert_eq!(r.failed as usize, r.failures.len());
-        assert_eq!(r.passed + r.failed + r.skipped, r.total);
-        assert_eq!((r.total, r.passed, r.failed), (10, 1, 9));
+        // `total` counts tests (5), not rows: with subtests and a teardown
+        // error, passed + failed + skipped is larger.
+        assert_eq!((r.total, r.passed, r.failed), (5, 1, 9));
         // The testcase's captured output is attached once.
         let out = crate::adapters::report::render(&r, 20);
         assert_eq!(out.matches("[stdout] uu").count(), 1, "got:\n{out}");
@@ -693,6 +810,31 @@ mod tests {
             .map(|l| format!("{l}\n"))
             .collect();
         assert_eq!(rows(&subtests_run(&stdout)), SUBTEST_ROWS);
+    }
+
+    /// A user's `--junitxml` keeps pytest's default xunit2 family, whose
+    /// testcases name no file.
+    #[test]
+    fn subtest_parameters_are_found_without_a_file_attribute() {
+        let stdout = fixture_text("subtests.stdout.txt");
+        let labelled: Vec<String> = subtests_run_of("subtests-xunit2.xml", &stdout)
+            .failures
+            .iter()
+            .map(|f| f.id.clone())
+            .collect();
+        assert_eq!(labelled[0], "test_s.test_regions [regional check] (region='r1')");
+        assert_eq!(labelled[3], "test_s.TestZones.test_zones (zone='a - b')");
+        assert_eq!(labelled[6], "test_s.Legacy.test_sub (n=2)");
+        let headers_only: String = stdout
+            .lines()
+            .filter(|l| !l.starts_with("SUBFAILED"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let r = subtests_run_of("subtests-xunit2.xml", &headers_only);
+        assert_eq!(
+            r.failures.iter().map(|f| f.id.clone()).collect::<Vec<_>>(),
+            labelled
+        );
     }
 
     #[test]
