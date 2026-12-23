@@ -53,12 +53,8 @@ pub fn estimate_tokens(text: &str, tokenizer: &str) -> usize {
                 if end < rest.len() {
                     // Cut after a newline (tokens never span one in o200k's
                     // pre-split for ordinary text); fall back to a char boundary.
-                    end = match rest[..end].rfind('\n') {
-                        Some(i) => i + 1,
-                        None => (end..rest.len())
-                            .find(|&i| rest.is_char_boundary(i))
-                            .unwrap_or(rest.len()),
-                    };
+                    end = crate::linecut::floor_char_boundary(rest, end);
+                    end = rest[..end].rfind('\n').map_or(end, |i| i + 1);
                 }
                 total += bpe.encode_with_special_tokens(&rest[..end]).len();
                 rest = &rest[end..];
@@ -386,6 +382,17 @@ fn render_report(recs: &[StatRecord], malformed: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_chunk_cut_inside_a_multibyte_character_does_not_panic() {
+        // Three bytes each, so the chunk size is not a character boundary.
+        assert_ne!(TOKENIZE_CHUNK % 3, 0);
+        let line = "\u{23af}".repeat(20);
+        let text = format!("{line}\n").repeat(TOKENIZE_CHUNK / 60);
+        let text = &text[..crate::linecut::floor_char_boundary(&text, TOKENIZE_CHUNK + 90)];
+        assert!(!text.is_char_boundary(TOKENIZE_CHUNK));
+        assert!(estimate_tokens(text, "o200k") > 0);
+    }
 
     fn sample_record() -> StatRecord {
         StatRecord {

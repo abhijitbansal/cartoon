@@ -1005,9 +1005,8 @@ fn window_large(text: &str) -> Option<String> {
     if text.len() <= WINDOW_THRESHOLD_BYTES {
         return None;
     }
-    let head_end = text[..WINDOW_HEAD_BYTES]
-        .rfind('\n')
-        .map_or(WINDOW_HEAD_BYTES, |i| i + 1);
+    let head_max = crate::linecut::floor_char_boundary(text, WINDOW_HEAD_BYTES);
+    let head_end = text[..head_max].rfind('\n').map_or(head_max, |i| i + 1);
     let mut tail_start = text.len() - WINDOW_TAIL_BYTES;
     while !text.is_char_boundary(tail_start) {
         tail_start += 1;
@@ -1158,5 +1157,13 @@ mod tests {
         assert!(cannot_execute(&e(libc::EISDIR)));
         assert!(cannot_execute(&e(libc::ENOEXEC)));
         assert!(!cannot_execute(&e(libc::ENOENT)));
+    }
+
+    #[test]
+    fn window_cut_inside_a_multibyte_character_does_not_panic() {
+        assert_ne!(WINDOW_HEAD_BYTES % 3, 0);
+        let text = "\u{23af}".repeat(WINDOW_THRESHOLD_BYTES / 3 + 10);
+        assert!(!text.is_char_boundary(WINDOW_HEAD_BYTES));
+        assert!(window_large(&text).is_some());
     }
 }
