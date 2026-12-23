@@ -37,8 +37,9 @@ Parked during the 0.8 focus-and-hardening branch (`feat/0.8-focus-and-hardening`
 ## Failure reports and hook (branch `fix/honest-failure-reports`)
 
 17. **Package runners when the tool is not installed locally.** `npx jest` and `uvx pytest` are approved by name, so the runner may download the package. Options: approve only when a project-local copy exists / leave. Default: leave.
-18. **`npm test -- @scope/pkg`** and other `@` arguments after `--` now get the normal prompt, because the test script may expand `@file`. Options: allow scope-shaped names / leave. Default: leave.
+18. **`npm test -w @scope/pkg`, `pnpm test --filter @scope/pkg`** and any other `@` argument to a package manager now get the normal prompt, because npm hands unknown options to the test script, which may expand `@file`. Options: allow the flags each manager is proven to keep for itself / leave. Default: leave.
 19. **Skipped XCTest under `swift test --parallel`** counts as passed: neither the output nor the result files mention the skip. Default: leave.
 20. **One very long line in `logs grep`** is printed whole. Options: cut around the match with a marker / leave. Default: leave.
 21. **Archive edge cases.** A truncated log still reads as "no matches"; a corrupt newest `meta.json` makes `--last` use the run before it (the CLI warns on stderr). Default: leave.
 22. **Split `src/adapters/swift_test.rs` and `src/adapters/cargo_test.rs`**, both well over 800 lines. Default: not split on this branch.
+23. **vitest message that quotes a summary divider and the next test's own `FAIL` header** can replace that test's details. Seen only with made-up output. Default: leave.
