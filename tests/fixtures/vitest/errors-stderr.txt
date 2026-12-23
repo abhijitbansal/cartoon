@@ -1,0 +1,215 @@
+
+⎯⎯⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  errors.test.js > hooked
+Error: setup exploded
+ ❯ errors.test.js:32:27
+     30|
+     31| describe('hooked', () => {
+     32|   beforeAll(() => { throw new Error('setup exploded'); });
+       |                           ^
+     33|   test('never', () => {});
+     34| });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/11]⎯
+
+
+⎯⎯⎯⎯⎯⎯⎯ Failed Tests 8 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  errors.test.js > nested objects
+AssertionError: expected { id: 1, name: 'alice', …(2) } to deeply equal { id: 1, name: 'alice', …(2) }
+
+- Expected
++ Received
+
+@@ -1,11 +1,11 @@
+  {
+    "id": 1,
+    "name": "alice",
+    "settings": {
+      "theme": "dark",
+-     "tz": "UTC",
++     "tz": "PST",
+    },
+    "tags": [
+      "a",
+      "b",
+    ],
+
+ ❯ errors.test.js:2:94
+      1| test('nested objects', () => {
+      2|   expect({ id: 1, name: 'alice', tags: ['a', 'b'], settings: { theme: …
+       |                                                                                              ^
+      3| });
+      4|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/11]⎯
+
+ FAIL  errors.test.js > multi line string
+AssertionError: expected 'line1\nfoo\nline3' to be 'line1\nbar\nline3' // Object.is equality
+
+- Expected
++ Received
+
+  line1
+- bar
++ foo
+  line3
+
+ ❯ errors.test.js:6:31
+      4|
+      5| test('multi line string', () => {
+      6|   expect('line1\nfoo\nline3').toBe('line1\nbar\nline3');
+       |                               ^
+      7| });
+      8|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/11]⎯
+
+ FAIL  errors.test.js > d > two errs
+AssertionError: expected 1 to be 2 // Object.is equality
+
+- Expected
++ Received
+
+- 2
++ 1
+
+ ❯ errors.test.js:11:38
+      9| describe('d', () => {
+     10|   afterEach((ctx) => { if (ctx.task.name === 'two errs') throw new Err…
+     11|   test('two errs', () => { expect(1).toBe(2); });
+       |                                      ^
+     12|   test('soft', () => {
+     13|     expect.soft('a', 'softA').toBe('b');
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/11]⎯
+
+ FAIL  errors.test.js > d > two errs
+Error: cleanup failed: temp dir locked
+ ❯ errors.test.js:10:64
+      8|
+      9| describe('d', () => {
+     10|   afterEach((ctx) => { if (ctx.task.name === 'two errs') throw new Err…
+       |                                                                ^
+     11|   test('two errs', () => { expect(1).toBe(2); });
+     12|   test('soft', () => {
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[5/11]⎯
+
+ FAIL  errors.test.js > d > soft
+AssertionError: softA: expected 'a' to be 'b' // Object.is equality
+
+Expected: "b"
+Received: "a"
+
+ ❯ errors.test.js:13:31
+     11|   test('two errs', () => { expect(1).toBe(2); });
+     12|   test('soft', () => {
+     13|     expect.soft('a', 'softA').toBe('b');
+       |                               ^
+     14|     expect.soft('x', 'softB').toBe('y');
+     15|   });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[6/11]⎯
+
+ FAIL  errors.test.js > d > soft
+AssertionError: softB: expected 'x' to be 'y' // Object.is equality
+
+Expected: "y"
+Received: "x"
+
+ ❯ errors.test.js:14:31
+     12|   test('soft', () => {
+     13|     expect.soft('a', 'softA').toBe('b');
+     14|     expect.soft('x', 'softB').toBe('y');
+       |                               ^
+     15|   });
+     16|   test('cause', () => {
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[7/11]⎯
+
+ FAIL  errors.test.js > d > cause
+Error: request failed
+ ❯ errors.test.js:17:11
+     15|   });
+     16|   test('cause', () => {
+     17|     throw new Error('request failed', { cause: new Error('ECONNREFUSED…
+       |           ^
+     18|   });
+     19| });
+
+Caused by: Error: ECONNREFUSED db
+ ❯ errors.test.js:17:48
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[8/11]⎯
+
+ FAIL  errors.test.js > grouped > first
+ FAIL  errors.test.js > grouped > second
+AssertionError: expected { k: 1 } to deeply equal { k: 2 }
+
+- Expected
++ Received
+
+  {
+-   "k": 2,
++   "k": 1,
+  }
+
+ ❯ errors.test.js:23:41
+     21| describe('grouped', () => {
+     22|   for (const name of ['first', 'second']) {
+     23|     test(name, () => { expect({ k: 1 }).toEqual({ k: 2 }); });
+       |                                         ^
+     24|   }
+     25| });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[9/11]⎯
+
+ FAIL  errors.test.js > cause with diff
+Error: wrapped
+ ❯ errors.test.js:28:59
+     26|
+     27| test('cause with diff', () => {
+     28|   try { expect('left').toBe('right'); } catch (e) { throw new Error('w…
+       |                                                           ^
+     29| });
+     30|
+
+Caused by: AssertionError: expected 'left' to be 'right' // Object.is equality
+
+Expected: "right"
+Received: "left"
+
+ ❯ errors.test.js:28:24
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[10/11]⎯
+
+⎯⎯⎯⎯⎯⎯ Unhandled Errors ⎯⎯⎯⎯⎯⎯
+
+Vitest caught 1 unhandled error during the test run.
+This might cause false positive tests. Resolve unhandled errors to make sure your tests are not affected.
+
+⎯⎯⎯⎯⎯ Uncaught Exception ⎯⎯⎯⎯⎯
+Error: late boom
+ ❯ Timeout._onTimeout errors.test.js:37:28
+     35|
+     36| test('leaks', () => {
+     37|   setTimeout(() => { throw new Error('late boom', { cause: new Error('…
+       |                            ^
+     38| });
+     39| test('waits', async () => { await new Promise(r => setTimeout(r, 50));…
+ ❯ listOnTimeout node:internal/timers:608:17
+ ❯ process.processTimers node:internal/timers:543:7
+
+This error originated in "errors.test.js" test file. It doesn't mean the error was thrown inside the file itself, but while it was running.
+The last test to run before this error was "waits". This means either:
+- the error was thrown while Vitest was running this test, or
+- the error was thrown after the test completed, and this was the most recent test at that point.
+Caused by: Error: late root
+ ❯ Timeout._onTimeout errors.test.js:37:60
+ ❯ listOnTimeout node:internal/timers:608:17
+ ❯ process.processTimers node:internal/timers:543:7
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯
+

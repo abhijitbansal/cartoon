@@ -165,10 +165,29 @@ fn is_key_line(t: &str) -> bool {
             .is_match(t)
 }
 
-/// Fit a trace into `max` lines. Over budget, keep the most informative
-/// lines (see `is_key_line`), then fill from the tail (where the error
-/// usually is) rather than the leading setup context, and always say how
-/// many lines were dropped, at the first gap.
+/// The first line of an error message, or of a cause: a trace can carry
+/// several errors (a failed test plus a failed hook), and each must survive.
+fn is_error_head(t: &str) -> bool {
+    static HEAD: OnceLock<Regex> = OnceLock::new();
+    HEAD.get_or_init(|| {
+        Regex::new(
+            r"^(Caused by: |Cause:|\[cause\]:|thrown: |([A-Za-z_][A-Za-z0-9_.]*)?(Error|Exception)(:| \[))",
+        )
+        .unwrap()
+    })
+    .is_match(t)
+}
+
+/// A changed line of an assertion diff.
+fn is_diff_line(t: &str) -> bool {
+    t.starts_with("- ") || t.starts_with("+ ")
+}
+
+/// Fit a trace into `max` lines. Over budget, keep error messages first,
+/// then the other informative lines (see `is_key_line`), then diff changes,
+/// then fill from the tail (where the error usually is) rather than the
+/// leading setup context, and always say how many lines were dropped, at the
+/// first gap.
 pub fn budget_trace(trace: &[String], max: usize) -> Vec<String> {
     if trace.len() <= max {
         return trace.to_vec();
@@ -179,13 +198,15 @@ pub fn budget_trace(trace: &[String], max: usize) -> Vec<String> {
     // One slot goes to the omitted-lines marker.
     let mut left = max.saturating_sub(1).max(1);
     let mut keep = vec![false; trace.len()];
-    for (i, l) in trace.iter().enumerate() {
-        if left == 0 {
-            break;
-        }
-        if is_key_line(l) {
-            keep[i] = true;
-            left -= 1;
+    for wanted in [is_error_head, is_key_line, is_diff_line] {
+        for (i, l) in trace.iter().enumerate() {
+            if left == 0 {
+                break;
+            }
+            if !keep[i] && wanted(l) {
+                keep[i] = true;
+                left -= 1;
+            }
         }
     }
     for i in (0..trace.len()).rev() {
@@ -283,13 +304,14 @@ pub fn relativize_value(v: &mut Value) {
     }
 }
 
+/// Installed-package directories: noise only as a whole path component, so
+/// a user's own `jest-app` or `site-packages-audit` directory is not.
+const NOISE_DIRS: &[&str] = &["node_modules", "site-packages"];
+
 const NOISE: &[&str] = &[
-    "site-packages",
     "/_pytest/",
     "/unittest/case.py",
     "/importlib/",
-    "node_modules",
-    "/jest-",
     "node:internal",
     // CPython import machinery: `<frozen importlib._bootstrap>:1204: in …`
     "<frozen ",
@@ -309,33 +331,65 @@ fn is_short_frame_header(t: &str) -> bool {
     )
 }
 
+/// Is this stack-frame line inside a framework or installed package?
+pub(super) fn is_noise_frame(line: &str) -> bool {
+    is_noise_frame_in(line, cwd_prefixes())
+}
+
+/// Paths under the working directory (`dirs`) are made relative first, so
+/// where the user keeps their project never counts.
+fn is_noise_frame_in(line: &str, dirs: &[String]) -> bool {
+    let rel = relativize_with(line, dirs);
+    rel.split(['/', '\\', ' ', '(', '"'])
+        .any(|part| NOISE_DIRS.contains(&part))
+        || NOISE.iter().any(|n| rel.contains(n))
+}
+
 /// Keep user-code frames, drop framework internals, drop blank lines and
 /// caret-only marker lines (^^^^) that point into dropped source context.
 pub fn trim_trace(raw: &str) -> Vec<String> {
+    trim_trace_in(raw, cwd_prefixes())
+}
+
+fn trim_trace_in(raw: &str, dirs: &[String]) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
-    let mut skip_frame = false;
+    // Indent of a dropped Python frame header: the deeper-indented source
+    // lines under it go too. Anything at or left of it is a message.
+    let mut skip_below: Option<usize> = None;
     for line in raw.lines() {
         let l = line.trim_end();
         let t = l.trim_start();
-        let is_frame_header =
-            t.starts_with("File \"") || t.starts_with("at ") || is_short_frame_header(t);
-        if is_frame_header {
-            skip_frame = NOISE.iter().any(|n| l.contains(n));
+        if t.is_empty() {
+            continue;
         }
-        // Python 3.11+ marks the failing expression with `~~~~^^^^` runs.
-        let is_caret_line = !t.is_empty() && t.chars().all(|c| c == '^' || c == '~' || c == ' ');
-        let is_traceback_header = t == "Traceback (most recent call last):";
-        // pytest prints `???` for source it cannot show (frozen modules).
-        let is_unknown_source = t == "???";
+        let indent = l.len() - t.len();
         // pytest's `E ` lines are the exception itself: kept even when the
         // frame they follow is framework noise.
         let is_pytest_error = t.starts_with("E ");
-        if (!skip_frame || is_pytest_error)
-            && !t.is_empty()
-            && !is_caret_line
-            && !is_traceback_header
-            && !is_unknown_source
-        {
+        if t.starts_with("at ") {
+            // A JS frame is one line: dropping it drops nothing after it.
+            if is_noise_frame_in(l, dirs) {
+                continue;
+            }
+            skip_below = None;
+        } else if t.starts_with("File \"") || is_short_frame_header(t) {
+            skip_below = is_noise_frame_in(l, dirs).then_some(indent);
+            if skip_below.is_some() {
+                continue;
+            }
+        } else if let Some(header) = skip_below {
+            if indent <= header {
+                skip_below = None;
+            } else if !is_pytest_error {
+                continue;
+            }
+        }
+        // Python 3.11+ marks the failing expression with `~~~~^^^^` runs.
+        let is_caret_line = t.chars().all(|c| c == '^' || c == '~' || c == ' ');
+        let is_traceback_header = t == "Traceback (most recent call last):";
+        // pytest prints `???` for source it cannot show (frozen modules).
+        let is_unknown_source = t == "???";
+        if !is_caret_line && !is_traceback_header && !is_unknown_source {
             lines.push(t.to_string());
         }
     }
@@ -718,6 +772,105 @@ mod tests {
         assert!(!t.contains("_gcd_import"), "got: {t}");
         assert!(t.contains("tests/test_dedup.py:3"));
         assert!(t.contains("ModuleNotFoundError"));
+    }
+
+    #[test]
+    fn trim_trace_keeps_messages_that_follow_a_dropped_js_frame() {
+        let raw = "Error: request failed\n    at Object.<anonymous> (/proj/a.test.js:4:11)\n    at run (/proj/node_modules/jest-circus/build/utils.js:298:28)\n\n    Cause:\n    Error: ECONNREFUSED 127.0.0.1:5432\n    at Object.<anonymous> (/proj/a.test.js:4:58)\nError: cleanup failed: temp dir locked\n    at Object.<anonymous> (/proj/a.test.js:2:58)";
+        assert_eq!(
+            trim_trace(raw),
+            vec![
+                "Error: request failed",
+                "at Object.<anonymous> (/proj/a.test.js:4:11)",
+                "Cause:",
+                "Error: ECONNREFUSED 127.0.0.1:5432",
+                "at Object.<anonymous> (/proj/a.test.js:4:58)",
+                "Error: cleanup failed: temp dir locked",
+                "at Object.<anonymous> (/proj/a.test.js:2:58)",
+            ]
+        );
+    }
+
+    #[test]
+    fn trim_trace_keeps_the_exception_after_a_python_noise_frame() {
+        let raw = "  File \"tests/t.py\", line 2, in f\n    g()\n  File \"/v/site-packages/lib/x.py\", line 9, in g\n    raise Boom()\nlib.Boom: it broke";
+        assert_eq!(
+            trim_trace(raw),
+            vec![
+                "File \"tests/t.py\", line 2, in f",
+                "g()",
+                "lib.Boom: it broke",
+            ]
+        );
+    }
+
+    #[test]
+    fn trim_trace_matches_noise_as_whole_path_components() {
+        let user = [
+            "at Object.<anonymous> (/home/u/jest-app/a.test.js:3:51)",
+            "at Object.<anonymous> (/home/u/my_node_modules_tool/a.js:1:1)",
+            "File \"/home/u/site-packages-audit/t.py\", line 2, in f",
+        ];
+        assert_eq!(trim_trace(&user.join("\n")), user);
+        let noise = [
+            "at node_modules/vite/dist/node.js:1:1",
+            "at run (node_modules/jest-circus/build/run.js:1:1)",
+            "at file:///p/node_modules/vitest/dist/run.js:1:1",
+            "at loadAndTransform node_modules/vite/dist/config.js:1:1",
+            "File \"/v/lib/python3.11/site-packages/x.py\", line 1, in f",
+        ];
+        for line in noise {
+            assert!(trim_trace(line).is_empty(), "kept: {line}");
+        }
+    }
+
+    #[test]
+    fn trim_trace_ignores_the_working_directory_when_matching_noise() {
+        let dirs = vec!["/p/node_modules/mylib".to_string()];
+        assert_eq!(
+            trim_trace_in("at f (/p/node_modules/mylib/a.js:1:1)", &dirs),
+            vec!["at f (/p/node_modules/mylib/a.js:1:1)"]
+        );
+        assert!(trim_trace_in(
+            "at f (/p/node_modules/mylib/node_modules/dep/a.js:1:1)",
+            &dirs
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn budget_keeps_every_error_message_over_other_lines() {
+        let mut trace: Vec<String> = (0..10).map(|i| format!("Expected line {i}")).collect();
+        trace.push("Error: cleanup failed".into());
+        trace.push("Caused by: Error: ECONNREFUSED db".into());
+        trace.extend((0..10).map(|i| format!("at f{i} (a.js:1:1)")));
+        let kept = budget_trace(&trace, 5);
+        assert!(
+            kept.contains(&"Error: cleanup failed".to_string()),
+            "{kept:?}"
+        );
+        assert!(
+            kept.contains(&"Caused by: Error: ECONNREFUSED db".to_string()),
+            "{kept:?}"
+        );
+        assert!(kept.iter().any(|l| l.contains("lines omitted")), "{kept:?}");
+    }
+
+    #[test]
+    fn budget_keeps_changed_diff_lines_over_frames() {
+        let mut trace: Vec<String> = (0..10).map(|i| format!("  \"k{i}\": {i},")).collect();
+        trace.push("-     \"tz\": \"UTC\",".into());
+        trace.push("+     \"tz\": \"PST\",".into());
+        trace.extend((0..10).map(|i| format!("at f{i} (a.js:1:1)")));
+        let kept = budget_trace(&trace, 5);
+        assert!(
+            kept.contains(&"-     \"tz\": \"UTC\",".to_string()),
+            "{kept:?}"
+        );
+        assert!(
+            kept.contains(&"+     \"tz\": \"PST\",".to_string()),
+            "{kept:?}"
+        );
     }
 
     #[test]

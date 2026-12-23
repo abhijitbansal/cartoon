@@ -1,0 +1,125 @@
+============================= test session starts ==============================
+platform darwin -- Python 3.11.15, pytest-9.0.3, pluggy-1.6.0
+rootdir: /home/user/proj
+collected 5 items
+
+test_s.py uuuFuF.FE.                                                   [100%]
+
+==================================== ERRORS ====================================
+______________________ ERROR at teardown of test_teardown ______________________
+
+    @pytest.fixture
+    def leaky():
+        yield
+>       raise OSError("teardown failed")
+E       OSError: teardown failed
+
+test_s.py:29: OSError
+=================================== FAILURES ===================================
+_________________ test_regions [regional check] (region='r1') __________________
+
+subtests = <_pytest.subtests.Subtests object at 0x106b2b610>
+
+    def test_regions(subtests):
+        for i in range(6):
+            with subtests.test("regional check", region=f"r{i}"):
+>               assert i % 2 == 0, f"odd {i}"
+E               AssertionError: odd 1
+E               assert (1 % 2) == 0
+
+test_s.py:9: AssertionError
+_________________ test_regions [regional check] (region='r3') __________________
+
+subtests = <_pytest.subtests.Subtests object at 0x106b2b610>
+
+    def test_regions(subtests):
+        for i in range(6):
+            with subtests.test("regional check", region=f"r{i}"):
+>               assert i % 2 == 0, f"odd {i}"
+E               AssertionError: odd 3
+E               assert (3 % 2) == 0
+
+test_s.py:9: AssertionError
+_________________ test_regions [regional check] (region='r5') __________________
+
+subtests = <_pytest.subtests.Subtests object at 0x106b2b610>
+
+    def test_regions(subtests):
+        for i in range(6):
+            with subtests.test("regional check", region=f"r{i}"):
+>               assert i % 2 == 0, f"odd {i}"
+E               AssertionError: odd 5
+E               assert (5 % 2) == 0
+
+test_s.py:9: AssertionError
+_________________________________ test_regions _________________________________
+contains 3 failed subtests
+_____________________ TestZones.test_zones (zone='a - b') ______________________
+
+self = <test_s.TestZones object at 0x106b2a3d0>
+subtests = <_pytest.subtests.Subtests object at 0x106b17e50>
+
+    def test_zones(self, subtests):
+        with subtests.test(zone="a - b"):
+>           assert False, "zone down"
+E           AssertionError: zone down
+E           assert False
+
+test_s.py:15: AssertionError
+_____________________________ TestZones.test_zones _____________________________
+
+self = <test_s.TestZones object at 0x106b2a3d0>
+subtests = <_pytest.subtests.Subtests object at 0x106b17e50>
+
+    def test_zones(self, subtests):
+        with subtests.test(zone="a - b"):
+            assert False, "zone down"
+>       raise RuntimeError("parent broke too")
+E       RuntimeError: parent broke too
+
+test_s.py:16: RuntimeError
+____________________________ Legacy.test_sub (n=1) _____________________________
+
+self = <test_s.Legacy testMethod=test_sub>
+
+    def test_sub(self):
+        for n in (1, 2):
+            with self.subTest(n=n):
+>               self.assertEqual(n, 0)
+E               AssertionError: 1 != 0
+
+test_s.py:23: AssertionError
+____________________________ Legacy.test_sub (n=2) _____________________________
+
+self = <test_s.Legacy testMethod=test_sub>
+
+    def test_sub(self):
+        for n in (1, 2):
+            with self.subTest(n=n):
+>               self.assertEqual(n, 0)
+E               AssertionError: 2 != 0
+
+test_s.py:23: AssertionError
+________________________________ test_teardown _________________________________
+
+leaky = None
+
+    def test_teardown(leaky):
+>       assert False, "body failed"
+E       AssertionError: body failed
+E       assert False
+
+test_s.py:33: AssertionError
+- generated xml file: /tmp/r.xml -
+=========================== short test summary info ============================
+SUBFAILED[regional check] (region='r1') test_s.py::test_regions - AssertionEr...
+SUBFAILED[regional check] (region='r3') test_s.py::test_regions - AssertionEr...
+SUBFAILED[regional check] (region='r5') test_s.py::test_regions - AssertionEr...
+FAILED test_s.py::test_regions - contains 3 failed subtests
+SUBFAILED(zone='a - b') test_s.py::TestZones::test_zones - AssertionError: zo...
+FAILED test_s.py::TestZones::test_zones - RuntimeError: parent broke too
+SUBFAILED(n=1) test_s.py::Legacy::test_sub - AssertionError: 1 != 0
+SUBFAILED(n=2) test_s.py::Legacy::test_sub - AssertionError: 2 != 0
+FAILED test_s.py::test_teardown - AssertionError: body failed
+ERROR test_s.py::test_teardown - OSError: teardown failed
+===================== 9 failed, 2 passed, 1 error in 0.03s =====================
