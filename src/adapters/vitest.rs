@@ -1,5 +1,5 @@
 use super::jest::{self, ConsoleEntry, ErrorDetail};
-use super::report::{is_noise_frame, Failure, TestReport};
+use super::report::{is_noise_frame, Failure};
 use super::{basename, Adapter, ParseOutcome, Prepared};
 use crate::runner::Captured;
 use anyhow::{Context, Result};
@@ -81,15 +81,20 @@ impl Adapter for Vitest {
         } else {
             Vec::new()
         };
-        // Assertion diffs and `Caused by` chains are only in the default
-        // reporter's failure blocks on stderr.
-        let details = error_details(&captured.stderr);
+        // Assertion diffs, `Caused by` chains and suite hook errors are only
+        // in the default reporter's failure summary on stderr.
+        let stderr: Vec<String> = captured.stderr.lines().map(jest::strip_ansi).collect();
+        let (details, summary_end) = summary_errors(&stderr);
         let mut report = jest::parse_json_detailed(&json, "vitest", &consoles, &details)?;
-        // Errors thrown outside any test (a suite hook, a leaked timer, an
-        // unhandled rejection) fail the run but are absent from the JSON
-        // report.
-        let mut outside = unclaimed_errors(&mut report, &details);
-        outside.extend(unhandled_errors(&captured.stderr));
+        // Errors thrown outside any test (a leaked timer, an unhandled
+        // rejection) fail the run but are absent from the JSON report. A run
+        // that passed has none, whatever its tests printed.
+        let failed_run = !captured.status.success();
+        let outside = if failed_run {
+            unhandled_errors(&stderr[summary_end..])
+        } else {
+            Vec::new()
+        };
         if !outside.is_empty() {
             // They explain a `success: false`: drop the generic placeholder.
             let before = report.failures.len();
@@ -100,6 +105,8 @@ impl Adapter for Vitest {
             report.failures.extend(outside);
         }
         let unexplained = jest::explain_run_failure(&mut report, &captured.stderr, "ERROR: ");
+        // A block the report could not place stays readable.
+        let unshown = failed_run && details.iter().any(|d| !d.claimed.get());
         Ok(ParseOutcome {
             report: super::AdapterReport::Tests(report),
             // stdout was the JSON payload (or, with our injected file
@@ -108,7 +115,7 @@ impl Adapter for Vitest {
             // unexplained.
             passthrough_stdout: (unexplained && file.is_some() && !captured.stdout.is_empty())
                 .then(|| captured.stdout.clone()),
-            passthrough_stderr: (unexplained && !captured.stderr.is_empty())
+            passthrough_stderr: ((unexplained || unshown) && !captured.stderr.is_empty())
                 .then(|| captured.stderr.clone()),
         })
     }
@@ -175,46 +182,103 @@ const RULE: char = '\u{23af}'; // ⎯
 /// Lines of a `Serialized Error:` object kept, at most.
 const MAX_SERIALIZED_LINES: usize = 5;
 
-/// One ` FAIL ` block of the default reporter. Identical errors share a
+/// One ` FAIL ` block of the failure summary. Identical errors share a
 /// block with several headers.
+#[derive(Default)]
 struct FailBlock {
     headers: Vec<String>,
     body: Vec<String>,
+    /// Listed under `Failed Suites`, not `Failed Tests`.
+    suite: bool,
 }
 
-fn fail_blocks(stderr: &str) -> Vec<FailBlock> {
-    let mut out: Vec<FailBlock> = Vec::new();
-    let mut current: Option<FailBlock> = None;
-    for raw in stderr.lines() {
-        let line = jest::strip_ansi(raw);
-        let line = line.trim_end();
-        if let Some(header) = line.strip_prefix(" FAIL ") {
-            match current.as_mut() {
-                Some(b) if b.body.is_empty() => b.headers.push(header.into()),
-                _ => out.extend(current.replace(FailBlock {
-                    headers: vec![header.into()],
-                    body: Vec::new(),
-                })),
-            }
-        } else if line.starts_with(RULE) {
-            // `⎯⎯[2/9]⎯` and titled banners end a block; a bare rule only
-            // precedes `Serialized Error:`.
-            if !line.trim_matches(RULE).is_empty() {
-                out.extend(current.take());
-            }
-        } else if let Some(b) = current.as_mut() {
-            if !line.is_empty() {
-                b.body.push(line.into());
+/// The title of a `⎯⎯ … ⎯⎯` line.
+fn banner_title(line: &str) -> Option<&str> {
+    let title = line.trim().strip_prefix(RULE)?;
+    Some(title.trim_matches(|c: char| c == RULE || c.is_whitespace()))
+}
+
+/// The kind of summary banner `line` is: `⎯⎯ Failed Suites 2 ⎯⎯` → suites.
+fn summary_banner(line: &str) -> Option<bool> {
+    // Vitest's own banners start the line.
+    let title = banner_title(line).filter(|_| line.starts_with(RULE))?;
+    if title.starts_with("Failed Suites ") {
+        Some(true)
+    } else {
+        title.starts_with("Failed Tests ").then_some(false)
+    }
+}
+
+/// `⎯⎯[2/9]⎯`, the divider closing a block → (2, 9).
+fn divider(line: &str) -> Option<(usize, usize)> {
+    let inner = line.strip_prefix(RULE)?;
+    let inner = inner.trim_matches(RULE);
+    let (k, n) = inner
+        .strip_prefix('[')?
+        .strip_suffix(']')?
+        .split_once('/')?;
+    Some((k.parse().ok()?, n.parse().ok()?))
+}
+
+/// The blocks of the run's failure summary and the line after its last one.
+/// Tests can print anything while they run, so only the last chain of
+/// `[1/n]`, `[2/n]`, … dividers and the banner above it count.
+fn fail_blocks(lines: &[String]) -> (Vec<FailBlock>, usize) {
+    let dividers: Vec<(usize, usize, usize)> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(at, l)| divider(l.trim_end()).map(|(k, n)| (at, k, n)))
+        .collect();
+    let Some(head) = dividers.iter().rposition(|&(_, k, _)| k == 1) else {
+        return (Vec::new(), 0);
+    };
+    let (first_end, _, total) = dividers[head];
+    let Some(banner) = lines[..first_end]
+        .iter()
+        .rposition(|l| summary_banner(l.trim_end()).is_some())
+    else {
+        return (Vec::new(), 0);
+    };
+    let chain = dividers[head..]
+        .iter()
+        .enumerate()
+        .take_while(|&(i, &(_, k, n))| k == i + 1 && n == total)
+        .map(|(_, &(at, _, _))| at);
+    let mut out = Vec::new();
+    let (mut start, mut suite) = (banner, false);
+    for end in chain {
+        let mut block = FailBlock::default();
+        for line in &lines[start..end] {
+            let line = line.trim_end();
+            let header = line.strip_prefix(" FAIL ");
+            if block.headers.is_empty() {
+                // Banners and blank lines lead up to the headers.
+                match (summary_banner(line), header) {
+                    (Some(kind), _) => suite = kind,
+                    (None, Some(h)) => block.headers.push(h.into()),
+                    (None, None) if line.is_empty() => {}
+                    (None, None) => break,
+                }
+            } else if let (true, Some(h)) = (block.body.is_empty(), header) {
+                block.headers.push(h.into());
+            } else if !line.is_empty() && !line.trim_matches(RULE).is_empty() {
+                // A bare rule only precedes `Serialized Error:`.
+                block.body.push(line.into());
             }
         }
+        if !block.headers.is_empty() {
+            block.suite = suite;
+            out.push(block);
+        }
+        start = end + 1;
     }
-    out.extend(current);
-    out
+    (out, start)
 }
 
 /// Split a block into message and diff, its frames, and its causes. The
 /// source code frames are dropped.
-fn error_detail(header: &str, body: &[String]) -> ErrorDetail {
+fn error_detail(header: &str, block: &FailBlock) -> ErrorDetail {
+    let body = &block.body;
     static FRAME: OnceLock<Regex> = OnceLock::new();
     let frame = FRAME.get_or_init(|| Regex::new(r"^\s*\u{276f} (.*:\d+:\d+)$").unwrap());
     // `file > describe > name`, or `file [ file ]` for the file itself.
@@ -228,12 +292,21 @@ fn error_detail(header: &str, body: &[String]) -> ErrorDetail {
     }
     let (mut head, mut frames, mut causes) = (Vec::new(), Vec::new(), Vec::new());
     let (mut framed, mut caused) = (false, false);
-    let mut lines = body.iter();
+    let mut lines = body.iter().peekable();
     while let Some(line) = lines.next() {
         if line.starts_with("Serialized Error:") {
+            // The object ends where the error's cause begins.
+            let mut shown = 1;
+            let mut extra = 0;
             causes.push(line.clone());
-            causes.extend(lines.by_ref().take(MAX_SERIALIZED_LINES - 1).cloned());
-            let extra = lines.by_ref().count();
+            while let Some(line) = lines.next_if(|l| !l.starts_with("Caused by:")) {
+                if shown < MAX_SERIALIZED_LINES {
+                    causes.push(line.clone());
+                    shown += 1;
+                } else {
+                    extra += 1;
+                }
+            }
             if extra > 0 {
                 causes.push(format!("\u{2026} +{extra} lines omitted (see raw_log)"));
             }
@@ -264,72 +337,41 @@ fn error_detail(header: &str, body: &[String]) -> ErrorDetail {
         head,
         frames,
         causes,
+        suite: block.suite,
+        merged: block.headers.len() > 1,
         claimed: Default::default(),
     }
 }
 
-fn error_details(stderr: &str) -> Vec<ErrorDetail> {
-    fail_blocks(stderr)
+fn summary_errors(lines: &[String]) -> (Vec<ErrorDetail>, usize) {
+    let (blocks, end) = fail_blocks(lines);
+    let details = blocks
         .iter()
-        .flat_map(|b| b.headers.iter().map(|h| error_detail(h, &b.body)))
-        .collect()
+        .flat_map(|b| b.headers.iter().map(|h| error_detail(h, b)))
+        .collect();
+    (details, end)
 }
 
-/// Blocks no test of the JSON report claimed: a file's own block adds to its
-/// suite failure, anything else (a throwing `beforeAll`) is a new failure.
-fn unclaimed_errors(report: &mut TestReport, details: &[ErrorDetail]) -> Vec<Failure> {
-    let mut out = Vec::new();
-    for d in details.iter().filter(|d| !d.claimed.get()) {
-        let first = d.head.first().map_or("", |h| h.trim());
-        if d.test.is_empty() {
-            let suite = report
-                .failures
-                .iter_mut()
-                .find(|f| f.loc.is_empty() && jest::same_file(&f.id, &d.file));
-            if let Some(f) = suite {
-                let extra: Vec<String> = if first.contains(&f.msg) {
-                    d.causes.clone()
-                } else {
-                    d.lines().collect()
-                };
-                let new: Vec<String> = extra.into_iter().filter(|l| !f.trace.contains(l)).collect();
-                f.trace.extend(new);
-                continue;
-            }
-        } else {
-            // A test already reported under a path we could not match.
-            let test = d.test.replace(" > ", " ");
-            if report
-                .failures
+/// One failure per error in vitest's `Unhandled Errors` section (stderr):
+/// from its last heading, after whatever the tests printed.
+fn unhandled_errors(lines: &[String]) -> Vec<Failure> {
+    let section = lines
+        .iter()
+        .rposition(|l| banner_title(l) == Some("Unhandled Errors"))
+        .or_else(|| {
+            lines
                 .iter()
-                .any(|f| f.id == test && f.msg == first)
-            {
-                continue;
-            }
-        }
-        out.push(Failure {
-            id: if d.test.is_empty() {
-                d.file.clone()
-            } else {
-                format!("{} > {}", d.file, d.test)
-            },
-            loc: d.file.clone(),
-            msg: first.into(),
-            trace: d.lines().skip(1).collect(),
+                .position(|l| banner_title(l).is_some_and(|t| t.starts_with("Unhandled Error")))
         });
-    }
-    out
-}
-
-/// One failure per error in vitest's `Unhandled Errors` section (stderr).
-fn unhandled_errors(stderr: &str) -> Vec<Failure> {
+    let Some(section) = section else {
+        return Vec::new();
+    };
     let mut out: Vec<Failure> = Vec::new();
     let mut in_section = false;
     let mut current: Option<Failure> = None;
     // Lines up to the first frame belong to the message (and its diff).
     let mut framed = false;
-    for raw in stderr.lines() {
-        let line = jest::strip_ansi(raw);
+    for line in &lines[section..] {
         let t = line.trim();
         let is_rule_line = t.starts_with(RULE);
         if is_rule_line {
@@ -546,6 +588,7 @@ mod tests {
         let prepared = Vitest.prepare(argv(&["vitest", "run"]));
         std::fs::write(prepared.artifact_path().unwrap(), json).unwrap();
         let mut cap = captured("");
+        cap.status = std::process::Command::new("false").status().unwrap();
         cap.stderr = stderr.into();
         match Vitest.parse(&cap, &prepared).unwrap().report {
             super::super::AdapterReport::Tests(r) => r,
@@ -635,7 +678,7 @@ mod tests {
         let json = r#"{"numTotalTests":1,"numPassedTests":0,"numFailedTests":1,"startTime":0,"testResults":[{"name":"/p/a.test.js","status":"failed","message":"","assertionResults":[{"fullName":"t","status":"failed","failureMessages":["Error: boom\n    at /p/a.test.js:1:1"]}]}]}"#;
         let props: String = (0..9).map(|i| format!("  k{i}: {i},\n")).collect();
         let stderr = format!(
-            " FAIL  a.test.js > t\nError: boom\n \u{276f} a.test.js:1:1\n\n\u{23af}\u{23af}\u{23af}\u{23af}\nSerialized Error: {{\n{props}}}\n\u{23af}\u{23af}\u{23af}\u{23af}[1/1]\u{23af}\n"
+            "\u{23af}\u{23af} Failed Tests 1 \u{23af}\u{23af}\n\n FAIL  a.test.js > t\nError: boom\n \u{276f} a.test.js:1:1\n\n\u{23af}\u{23af}\u{23af}\u{23af}\nSerialized Error: {{\n{props}}}\n\u{23af}\u{23af}\u{23af}\u{23af}[1/1]\u{23af}\n"
         );
         let t = parse_run(json, &stderr).failures[0].trace.join("\n");
         assert!(t.contains("Serialized Error: {"), "{t}");
@@ -654,6 +697,118 @@ mod tests {
             .trace
             .join("\n");
         assert!(t.contains("Caused by: Error: Failed to load url"), "{t}");
+    }
+
+    /// Real vitest 5: two projects over one file, `test.each` rows sharing a
+    /// name and a first message line, a hook-only describe, and test output
+    /// and messages that look like parts of the failure summary.
+    fn namesakes_run() -> crate::adapters::report::TestReport {
+        parse_run(
+            &fixture("namesakes-report.json"),
+            &fixture("namesakes-stderr.txt"),
+        )
+    }
+
+    fn traces_named(r: &crate::adapters::report::TestReport, id: &str) -> Vec<String> {
+        r.failures
+            .iter()
+            .filter(|f| f.id == id)
+            .map(|f| f.trace.join("\n"))
+            .collect()
+    }
+
+    #[test]
+    fn namesakes_with_one_first_line_keep_their_own_diffs() {
+        let r = namesakes_run();
+        let who = traces_named(&r, "who");
+        assert_eq!(who.len(), 2);
+        assert!(who[0].contains(r#""who": "ONE""#), "{}", who[0]);
+        assert!(!who[0].contains("TWO"), "{}", who[0]);
+        assert!(who[1].contains(r#""who": "TWO""#), "{}", who[1]);
+        assert!(!who[1].contains("ONE"), "{}", who[1]);
+        let only = traces_named(&r, "only");
+        assert!(!only[0].contains("ONLY_TWO"), "{}", only[0]);
+        assert!(!only[1].contains("ONLY_ONE"), "{}", only[1]);
+    }
+
+    #[test]
+    fn blocks_that_cannot_be_matched_are_shown_as_unmatched() {
+        // Vitest merged rows 1 and 3, so block order is not test order.
+        let r = namesakes_run();
+        let rows = traces_named(&r, "row");
+        assert_eq!(rows.len(), 6);
+        for t in &rows {
+            if t.contains(r#""got": "a""#) || t.contains(r#""got": "b""#) {
+                assert!(t.contains("One of 6 same-named failures"), "{t}");
+            }
+        }
+        let out = crate::adapters::report::render(&r, 20);
+        assert!(out.contains(r#"+   \"got\": \"a\","#), "got:\n{out}");
+        assert!(out.contains(r#"+   \"got\": \"b\","#), "got:\n{out}");
+    }
+
+    #[test]
+    fn rows_come_only_from_the_json_report() {
+        let r = namesakes_run();
+        assert_eq!((r.total, r.passed, r.failed, r.skipped), (18, 1, 17, 1));
+        let ids: Vec<&str> = r.failures.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids.len(), 17, "{ids:?}");
+        assert!(ids.contains(&"hook.test.js > only hook"), "{ids:?}");
+        // The hook error replaces the suite's "failed to run" placeholder.
+        assert!(!ids.iter().any(|i| i.ends_with("/hook.test.js")), "{ids:?}");
+        for fake in ["printed by a test", "invented.js", "some/other.js"] {
+            assert!(!ids.iter().any(|i| i.contains(fake)), "{ids:?}");
+        }
+    }
+
+    #[test]
+    fn a_cause_after_serialized_properties_keeps_its_frame() {
+        let t = traces_named(&namesakes_run(), "nested props").remove(0);
+        assert!(t.contains("Serialized Error: {"), "{t}");
+        assert!(t.contains("Caused by: Error: ROOTDB"), "{t}");
+        assert!(t.contains("at same.test.js:22:16"), "{t}");
+        assert!(!t.contains('\u{276f}'), "{t}");
+    }
+
+    #[test]
+    fn test_output_never_fails_a_passing_run() {
+        let json = r#"{"numTotalTests":1,"numPassedTests":1,"numFailedTests":0,"startTime":0,"success":true,"testResults":[{"name":"/p/a.test.js","status":"passed","message":"","assertionResults":[{"fullName":"t","status":"passed","failureMessages":[]}]}]}"#;
+        let r = "\u{23af}\u{23af}\u{23af}";
+        let prepared = Vitest.prepare(argv(&["vitest", "run"]));
+        std::fs::write(prepared.artifact_path().unwrap(), json).unwrap();
+        let mut cap = captured("");
+        cap.stderr = format!(
+            "stderr | a.test.js > t\n{r} Failed Tests 1 {r}\n\n FAIL  some/other.js > x\nError: no\n\n{r}[1/1]{r}\n\n{r} Unhandled Errors {r}\n\n{r} Uncaught Exception {r}\nError: nor this\n"
+        );
+        let out = Vitest.parse(&cap, &prepared).unwrap();
+        assert!(out.passthrough_stderr.is_none());
+        match out.report {
+            super::super::AdapterReport::Tests(t) => {
+                assert_eq!((t.failed, t.failures.len()), (0, 0), "{:?}", t.failures)
+            }
+            _ => panic!("expected test report"),
+        }
+    }
+
+    #[test]
+    fn a_block_for_no_failed_test_adds_no_row_and_keeps_stderr() {
+        let json = r#"{"numTotalTests":1,"numPassedTests":0,"numFailedTests":1,"startTime":0,"success":false,"testResults":[{"name":"/p/a.test.js","status":"failed","message":"","assertionResults":[{"fullName":"t","status":"failed","failureMessages":["Error: boom\n    at /p/a.test.js:1:1"]}]}]}"#;
+        let r = "\u{23af}\u{23af}\u{23af}";
+        let prepared = Vitest.prepare(argv(&["vitest", "run"]));
+        std::fs::write(prepared.artifact_path().unwrap(), json).unwrap();
+        let mut cap = captured("");
+        cap.status = std::process::Command::new("false").status().unwrap();
+        cap.stderr = format!(
+            "{r} Failed Tests 2 {r}\n\n FAIL  a.test.js > t\nError: boom\n \u{276f} a.test.js:1:1\n\n{r}[1/2]{r}\n\n FAIL  a.test.js > unknown\nError: stray\n\n{r}[2/2]{r}\n"
+        );
+        let out = Vitest.parse(&cap, &prepared).unwrap();
+        assert!(out.passthrough_stderr.is_some());
+        match out.report {
+            super::super::AdapterReport::Tests(t) => {
+                assert_eq!((t.failed, t.failures.len()), (1, 1), "{:?}", t.failures)
+            }
+            _ => panic!("expected test report"),
+        }
     }
 
     #[test]

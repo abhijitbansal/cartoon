@@ -174,7 +174,7 @@ fn is_error_head(t: &str) -> bool {
     static HEAD: OnceLock<Regex> = OnceLock::new();
     HEAD.get_or_init(|| {
         Regex::new(
-            r"^(Caused by: |Cause:|\[cause\]:|thrown: |([A-Za-z_][A-Za-z0-9_.]*)?(Error|Exception)(:| \[))",
+            r"^(Caused by: |Cause:|\[cause\]:|thrown: |One of \d+ same-named failures|([A-Za-z_][A-Za-z0-9_.]*)?(Error|Exception)(:| \[))",
         )
         .unwrap()
     })
