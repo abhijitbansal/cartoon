@@ -5,7 +5,7 @@ use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
 
 pub struct Jest;
@@ -753,6 +753,34 @@ impl SuiteRows {
     }
 }
 
+/// The files the printed path names among those `holding` a suite. Walks the
+/// shorter of the two lists: a run can have thousands of either.
+fn holders(
+    holding: Option<&BTreeSet<usize>>,
+    files: &[JestFile],
+    known: &Paths,
+    failed: &[usize],
+    printed: &str,
+) -> Vec<usize> {
+    let Some(holding) = holding else {
+        return Vec::new();
+    };
+    let named = known.by_suffix.get(printed.trim_start_matches("./"));
+    if named.map_or(0, Vec::len) <= holding.len() {
+        known
+            .named(printed)
+            .map(|k| failed[k])
+            .filter(|i| holding.contains(i))
+            .collect()
+    } else {
+        holding
+            .iter()
+            .copied()
+            .filter(|&i| same_file(&files[i].name, printed))
+            .collect()
+    }
+}
+
 /// Failures from the blocks listed under failed suites. Only the JSON report
 /// says what failed: a block needs a failed file, and for a hook a suite of
 /// that file. `suites` are the (file, failure) rows the files gave already.
@@ -771,15 +799,12 @@ fn add_suite_blocks(
         .filter(|&i| files[i].status == "failed")
         .collect();
     // The files holding each `describe`.
-    let mut describes: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut describes: HashMap<String, BTreeSet<usize>> = HashMap::new();
     for &i in &failed {
         for a in &files[i].asserts {
             for depth in 1..=a.ancestors.len() {
                 let name = name_key(&a.ancestors[..depth].join(" > "));
-                let holding = describes.entry(name).or_default();
-                if holding.last() != Some(&i) {
-                    holding.push(i);
-                }
+                describes.entry(name).or_default().insert(i);
             }
         }
     }
@@ -838,12 +863,8 @@ fn add_suite_blocks(
                 hooks
                     .entry((d.file.as_str(), name.clone()))
                     .or_insert_with(|| {
-                        let holding = describes.get(&name).map_or(&[][..], Vec::as_slice);
-                        let holding = holding
-                            .iter()
-                            .copied()
-                            .filter(|&i| same_file(&files[i].name, &d.file));
-                        (holding.collect(), 0)
+                        let holding = describes.get(&name);
+                        (holders(holding, files, &known, &failed, &d.file), 0)
                     });
             if holders.is_empty() {
                 continue;
