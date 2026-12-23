@@ -3,13 +3,17 @@
 //! runner that printed JUnit XML to stdout. Runs only on the no-adapter
 //! path, is parse-only (never changes the child's argv), and its rendering
 //! goes through the same net-savings guard as everything else.
+//!
+//! A report replaces the output, so it must explain the exit code: when the
+//! run failed and the report would show no failure, nothing is sniffed and
+//! the ladder keeps the text that says why.
 use crate::adapters::report::{Failure, TestReport};
 use regex::Regex;
 use std::sync::OnceLock;
 
 /// Rendered TOON plus a mode label for stats, or None when nothing matched.
 pub fn sniff(stdout: &str, stderr: &str, exit: i32) -> Option<(String, &'static str)> {
-    if let Some(r) = sniff_xctest(stdout, stderr) {
+    if let Some(r) = sniff_xctest(stdout, stderr).filter(|r| explains_exit(r, exit)) {
         return Some((crate::adapters::report::render(&r, 20), "sniff-xctest"));
     }
     if let Some(v) = sniff_xcodebuild(stdout, stderr, exit) {
@@ -19,10 +23,16 @@ pub fn sniff(stdout: &str, stderr: &str, exit: i32) -> Option<(String, &'static 
             "sniff-xcodebuild",
         ));
     }
-    if let Some(r) = sniff_junit(stdout) {
+    if let Some(r) = sniff_junit(stdout).filter(|r| explains_exit(r, exit)) {
         return Some((crate::adapters::report::render(&r, 20), "sniff-junit"));
     }
     None
+}
+
+/// Whether `report` may stand in for the output of a run that exited with
+/// `exit`: a failed run needs at least one failure in it.
+pub fn explains_exit(report: &TestReport, exit: i32) -> bool {
+    exit == 0 || report.failed > 0 || !report.failures.is_empty()
 }
 
 fn looks_like_xcodebuild(text: &str) -> bool {
@@ -34,8 +44,8 @@ fn looks_like_xcodebuild(text: &str) -> bool {
 }
 
 /// clang/swift diagnostics inside an xcodebuild-shaped log. A failed build
-/// with zero diagnostics (signing, linker, missing scheme) is left to the
-/// ladder so the real error is not hidden behind an empty table.
+/// with no located error (signing, linker, missing scheme), warnings or not,
+/// is left to the ladder so the real error is not hidden behind the table.
 fn sniff_xcodebuild(stdout: &str, stderr: &str, exit: i32) -> Option<serde_json::Value> {
     if !looks_like_xcodebuild(stdout) && !looks_like_xcodebuild(stderr) {
         return None;
@@ -45,7 +55,7 @@ fn sniff_xcodebuild(stdout: &str, stderr: &str, exit: i32) -> Option<serde_json:
     diags.extend(d2);
     errors += e2;
     warnings += w2;
-    if exit != 0 && errors + warnings == 0 {
+    if exit != 0 && errors == 0 {
         return None;
     }
     Some(crate::adapters::diagnostics::build_value(
@@ -63,6 +73,7 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
 /// XCTest's text protocol: `Test Case '-[Suite test]' passed|failed|skipped
 /// (…)`, `path:line: error: -[Suite test] : msg`, and the final
 /// `Executed N tests, with M failures … in T seconds` line.
+/// Swift Testing results in the same log (Xcode runs both) are added.
 fn sniff_xctest(stdout: &str, stderr: &str) -> Option<TestReport> {
     static EXECUTED: OnceLock<Regex> = OnceLock::new();
     static CASE: OnceLock<Regex> = OnceLock::new();
@@ -123,21 +134,71 @@ fn sniff_xctest(stdout: &str, stderr: &str) -> Option<TestReport> {
     }
     // The summary line is authoritative for counts; per-case lines fill in
     // detail (nested suites print several "Executed" lines — we took the last).
+    // With several test bundles the last line covers only its own, so the
+    // case lines win when they add up to more.
     let failed = failed.max(failed_reported);
+    let total = total.max(passed + failed + skipped);
     let passed = if passed + failed + skipped == total {
         passed
     } else {
         total.saturating_sub(failed + skipped)
     };
+    let swift = sniff_swift_testing(text);
+    failures.extend(swift.failures);
     Some(TestReport {
         runner: "xcodebuild-test",
-        total,
-        passed,
-        failed,
+        total: total + swift.total,
+        passed: passed + swift.total.saturating_sub(swift.failed),
+        failed: failed + swift.failed,
         skipped,
         duration_s,
         failures,
     })
+}
+
+#[derive(Default)]
+struct SwiftTesting {
+    total: u64,
+    failed: u64,
+    failures: Vec<Failure>,
+}
+
+/// Swift Testing's lines: `✘ Test name() recorded an issue at F.swift:L:C:
+/// msg` (one row per issue, so nothing is lost when a test records several)
+/// and `✘ Test run with N tests …`.
+fn sniff_swift_testing(text: &str) -> SwiftTesting {
+    static ISSUE: OnceLock<Regex> = OnceLock::new();
+    static RUN: OnceLock<Regex> = OnceLock::new();
+    let issue = re(
+        &ISSUE,
+        r"Test (?P<id>.+?) recorded an issue(?: with (?P<args>.+?))? at (?P<loc>\S+:\d+:\d+): (?P<msg>.*)$",
+    );
+    let run = re(
+        &RUN,
+        r"Test run with (\d+) tests?\b.* (?:passed|failed) after",
+    );
+    let mut out = SwiftTesting::default();
+    let mut failed_ids = std::collections::BTreeSet::new();
+    for line in text.lines().map(str::trim_end) {
+        if let Some(c) = issue.captures(line) {
+            failed_ids.insert(c["id"].to_string());
+            let msg = match c.name("args") {
+                Some(a) => format!("[{}] {}", a.as_str(), &c["msg"]),
+                None => c["msg"].to_string(),
+            };
+            out.failures.push(Failure {
+                id: c["id"].to_string(),
+                loc: c["loc"].to_string(),
+                msg,
+                trace: Vec::new(),
+            });
+        } else if let Some(c) = run.captures(line) {
+            out.total += c[1].parse::<u64>().unwrap_or(0);
+        }
+    }
+    out.failed = failed_ids.len() as u64;
+    out.total = out.total.max(out.failed);
+    out
 }
 
 /// JUnit/xUnit XML printed straight to stdout.
@@ -201,5 +262,64 @@ mod tests {
         let (out, mode) = sniff(log, "", 0).unwrap();
         assert_eq!(mode, "sniff-xcodebuild");
         assert!(out.contains("errors: 0"), "{out}");
+    }
+
+    fn xctest_log(cases: u64) -> String {
+        let mut s = String::new();
+        for i in 0..cases {
+            s.push_str(&format!(
+                "Test Case '-[A.B t{i}]' passed (0.001 seconds).\n"
+            ));
+        }
+        s.push_str(&format!(
+            "Executed {cases} tests, with 0 failures (0 unexpected) in 0.04 (0.05) seconds\n"
+        ));
+        s
+    }
+
+    #[test]
+    fn failed_run_with_only_passing_xctests_is_not_reported_as_clean() {
+        let log = format!("{}FATAL: signing identity not found\n", xctest_log(40));
+        assert!(sniff(&log, "", 1).is_none());
+        assert!(sniff(&log, "", 0).is_some());
+    }
+
+    #[test]
+    fn failed_build_whose_only_diagnostic_is_a_warning_is_left_to_the_ladder() {
+        let log = "/d/App/A.swift:3:5: warning: 'NavigationView' was deprecated\nUndefined symbols for architecture arm64:\n  \"_missingSymbol\", referenced from:\nld: symbol(s) not found for architecture arm64\nclang: error: linker command failed with exit code 1\n** BUILD FAILED **\n";
+        assert!(sniff(log, "", 65).is_none());
+        assert!(sniff(log, "", 0).is_some());
+    }
+
+    #[test]
+    fn failed_run_with_only_passing_junit_is_not_reported_as_clean() {
+        let xml = "<?xml version=\"1.0\"?><testsuite name=\"s\" tests=\"1\" time=\"0.1\"><testcase classname=\"c\" name=\"t\"/></testsuite>";
+        assert!(sniff(xml, "", 7).is_none());
+    }
+
+    #[test]
+    fn xctest_counts_cover_every_bundle_not_only_the_last_summary() {
+        let log = format!(
+            "{}Test Case '-[A.B bad]' failed (0.002 seconds).\n/d/T.swift:9: error: -[A.B bad] : boom\nExecuted 0 tests, with 0 failures (0 unexpected) in 0.000 (0.001) seconds\n",
+            xctest_log(30)
+        );
+        let (out, _) = sniff(&log, "", 65).unwrap();
+        assert!(out.contains("total: 31"), "{out}");
+        assert!(out.contains("passed: 30"), "{out}");
+        assert!(out.contains("failed: 1"), "{out}");
+    }
+
+    #[test]
+    fn swift_testing_issues_beside_xctest_are_reported() {
+        let log = format!(
+            "{}\u{2718} Test signsIn() recorded an issue at Login.swift:44:9: Expectation failed: (a == b)\n\u{2718} Test signsIn() recorded an issue at Login.swift:45:9: Expectation failed: (c == d)\n\u{2718} Test signsIn() failed after 0.001 seconds with 2 issues.\n\u{2718} Test run with 3 tests in 1 suite failed after 0.002 seconds with 2 issues.\n",
+            xctest_log(5)
+        );
+        let (out, _) = sniff(&log, "", 65).unwrap();
+        assert!(out.contains("Login.swift:44"), "{out}");
+        assert!(out.contains("Login.swift:45"), "{out}");
+        assert!(out.contains("total: 8"), "{out}");
+        assert!(out.contains("failed: 1"), "{out}");
+        assert!(out.contains("passed: 7"), "{out}");
     }
 }

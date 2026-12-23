@@ -490,3 +490,49 @@ printf 'a\nb\nc\n'"#;
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("was not applied"), "{stderr}");
 }
+
+/// A script that wrote a passing JUnit file and then failed for another
+/// reason must show that reason, never a clean `failed: 0` report.
+#[test]
+fn junit_report_never_hides_why_a_run_failed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let xml = tmp.path().join("out.xml");
+    let cases: String = (0..40)
+        .map(|i| format!("<testcase classname=\"c\" name=\"t{i}\"/>"))
+        .collect();
+    let script = format!(
+        "printf '%s' '<testsuite name=\"s\" tests=\"40\" time=\"0.1\">{cases}</testsuite>' > '{}'; seq 1 400; echo 'error: missing TOKEN'; exit 3",
+        xml.display()
+    );
+    let assert = cartoon()
+        .env("XDG_STATE_HOME", tmp.path())
+        .args(["--junit", xml.to_str().unwrap(), "sh", "-c", &script])
+        .assert()
+        .code(3);
+    let out = String::from_utf8_lossy(&assert.get_output().stdout).into_owned();
+    let err = String::from_utf8_lossy(&assert.get_output().stderr).into_owned();
+    assert!(out.contains("missing TOKEN"), "{out}");
+    assert!(!out.contains("failed: 0"), "{out}");
+    assert!(
+        err.contains("--junit"),
+        "says why there is no report: {err}"
+    );
+}
+
+/// A sniffed report of a failed run states the exit code.
+#[test]
+fn sniffed_report_shows_the_exit_code() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = r#"for i in $(seq 1 60); do echo "Test Case '-[A.B t$i]' passed (0.001 seconds)."; done
+echo "Test Case '-[A.B bad]' failed (0.002 seconds)."
+echo "/d/T.swift:9: error: -[A.B bad] : boom"
+echo "Executed 61 tests, with 1 failure (0 unexpected) in 0.04 (0.05) seconds"
+exit 65"#;
+    cartoon()
+        .env("XDG_STATE_HOME", tmp.path())
+        .args(["sh", "-c", script])
+        .assert()
+        .code(65)
+        .stdout(contains("failed: 1"))
+        .stdout(contains("exit_code: 65"));
+}
