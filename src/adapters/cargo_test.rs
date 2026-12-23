@@ -8,7 +8,7 @@ use super::{basename, Adapter, AdapterReport, ParseOutcome, Prepared};
 use crate::runner::Captured;
 use anyhow::{Context, Result};
 use regex::{Match, Regex};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::OnceLock;
 
 pub struct CargoTest;
@@ -202,51 +202,59 @@ fn panic_msg(block: &str) -> String {
     String::new()
 }
 
-/// Names listed in a trailing `failures:\n    name\n...` summary — as
-/// opposed to the `failures:\n\n---- name stdout ----` block-intro form,
-/// which is followed by a blank line rather than an indented name.
-/// `cargo test -- --show-output` prints the same `---- name stdout ----`
-/// header shape for PASSING tests under a `successes:` section; only names
-/// that appear in a failures summary are real failures.
-fn failing_names(stdout: &str) -> Vec<String> {
-    static SUMMARY: OnceLock<Regex> = OnceLock::new();
-    let summary_re = re(&SUMMARY, r"(?m)^failures:\n((?:[ \t]+\S.*\n)+)");
-    let mut names: Vec<String> = Vec::new();
-    for cap in summary_re.captures_iter(stdout) {
-        for line in cap[1].lines() {
-            let name = line.trim();
-            if !name.is_empty() && !names.iter().any(|n| n == name) {
-                names.push(name.to_string());
-            }
-        }
-    }
-    names
-}
+/// Panic reports printed straight to a stream (`--nocapture` leaves them out
+/// of stdout's report), by thread name and in order. libtest names each test's
+/// thread after the test.
+struct Panics(HashMap<String, VecDeque<String>>);
 
-/// The panic text for test `name` printed straight to the stream (no
-/// `---- name stdout ----` block: `--nocapture` sends it to stderr). libtest
-/// names each test's thread after the test, so the `thread '<name>'` line
-/// identifies it; the block runs to the next thread panic or cargo/libtest
-/// banner.
-fn stream_panic_block(stream: &str, name: &str) -> Option<String> {
-    static BOUNDARY: OnceLock<Regex> = OnceLock::new();
-    let boundary_re = re(
-        &BOUNDARY,
-        r"(?m)^(?:thread '|error: test failed|\s+Running |---- |failures:|test result:|running \d+ tests?)",
-    );
-    let head = Regex::new(&format!(
-        r"(?m)^thread '{}'(?: \(\d+\))? panicked at ",
-        regex::escape(name)
-    ))
-    .ok()?;
-    let m = head.find(stream)?;
-    let line_end = stream[m.end()..]
-        .find('\n')
-        .map_or(stream.len(), |i| m.end() + i);
-    let end = boundary_re
-        .find_at(stream, line_end)
-        .map_or(stream.len(), |b| b.start());
-    Some(stream[m.start()..end].trim().to_string())
+impl Panics {
+    /// Panics on stderr. libtest's report never goes there, so a message may
+    /// hold lines that look like one.
+    fn on_stderr(stream: &str) -> Self {
+        static BOUNDARY: OnceLock<Regex> = OnceLock::new();
+        let boundary = re(
+            &BOUNDARY,
+            r"(?m)^(?:thread '|error: (?:doc)?test failed|\s+Running |\s+Doc-tests )",
+        );
+        Self::between(stream, boundary)
+    }
+
+    /// Panics mixed into stdout (`2>&1`), where the report follows them.
+    fn on_stdout(stream: &str) -> Self {
+        static BOUNDARY: OnceLock<Regex> = OnceLock::new();
+        let boundary = re(
+            &BOUNDARY,
+            r"(?m)^(?:thread '|error: test failed|\s+Running |---- |failures:|test result:|running \d+ tests?)",
+        );
+        Self::between(stream, boundary)
+    }
+
+    /// Each block runs from its `thread` line to the next `boundary`.
+    fn between(stream: &str, boundary: &Regex) -> Self {
+        static HEAD: OnceLock<Regex> = OnceLock::new();
+        let head = re(&HEAD, r"(?m)^thread '(.*)'(?: \(\d+\))? panicked at ");
+        let ends: Vec<usize> = boundary.find_iter(stream).map(|b| b.start()).collect();
+        let mut panics: HashMap<String, VecDeque<String>> = HashMap::new();
+        for c in head.captures_iter(stream) {
+            let (Some(found), Some(name)) = (c.get(0), c.get(1)) else {
+                continue;
+            };
+            let line_end = stream[found.end()..]
+                .find('\n')
+                .map_or(stream.len(), |i| found.end() + i);
+            let next = ends.partition_point(|&end| end < line_end);
+            let end = ends.get(next).copied().unwrap_or(stream.len());
+            panics
+                .entry(name.as_str().to_string())
+                .or_default()
+                .push_back(stream[found.start()..end].trim().to_string());
+        }
+        Panics(panics)
+    }
+
+    fn take(&mut self, name: &str) -> Option<String> {
+        self.0.get_mut(name)?.pop_front()
+    }
 }
 
 /// Drop Rust backtrace frames that point into std/core/alloc/libtest (and
@@ -313,46 +321,46 @@ fn failure_from_block(id: String, block: &str) -> Failure {
     }
 }
 
-/// `---- <name> stdout ----` headers and the content between them: up to
-/// the next such header, or the next `failures:` / `test result:` /
-/// `running N tests` line — whichever comes first (a multi-binary run packs
-/// several of these in sequence, and an earlier binary's block must not
-/// swallow its own summary, `test result:` line, and the next binary's
-/// `running N tests` banner). Only headers whose name appears in the
-/// trailing failures summary are kept — see `failing_names`.
-fn cargo_test_blocks(stdout: &str) -> Vec<(String, String)> {
-    static HEADER: OnceLock<Regex> = OnceLock::new();
-    static BOUNDARY: OnceLock<Regex> = OnceLock::new();
-    let header_re = re(&HEADER, r"(?m)^---- (.+) stdout ----$");
-    let boundary_re = re(
-        &BOUNDARY,
-        r"(?m)^(?:failures:|test result:|running \d+ tests?)",
-    );
-    let caps: Vec<_> = header_re.captures_iter(stdout).collect();
-    let failing = failing_names(stdout);
-    caps.iter()
+/// The test named by a `---- name stdout ----` line.
+fn block_name(line: &str) -> Option<&str> {
+    line.strip_prefix("---- ")?.strip_suffix(" stdout ----")
+}
+
+/// The failures one binary reported: a row per name in its summary, with its
+/// `---- name stdout ----` block, or else the panic `panic_of` finds.
+/// `--show-output` prints the same header for passing tests; their names are
+/// not in the summary.
+fn reported_failures(
+    segment: &Segment,
+    panic_of: &mut impl FnMut(&str) -> Option<String>,
+) -> Vec<Failure> {
+    let listed: HashSet<&str> = segment.summary.iter().copied().collect();
+    let mut seen = HashSet::new();
+    let body = &segment.lines[..segment.summary_at];
+    let starts: Vec<(usize, &str)> = body
+        .iter()
         .enumerate()
-        .filter_map(|(i, cap)| {
-            let name = cap[1].to_string();
-            if !failing.contains(&name) {
-                return None;
-            }
-            let content_start = cap.get(0).unwrap().end();
-            let next_header = caps
-                .get(i + 1)
-                .map(|c| c.get(0).unwrap().start())
-                .unwrap_or(stdout.len());
-            let next_boundary = boundary_re
-                .find_at(stdout, content_start)
-                .map(|m| m.start())
-                .filter(|&pos| pos < next_header)
-                .unwrap_or(next_header);
-            Some((
-                name,
-                stdout[content_start..next_boundary].trim().to_string(),
-            ))
+        .filter_map(|(at, line)| {
+            let name = block_name(line).filter(|n| listed.contains(n))?;
+            seen.insert(name).then_some((at, name))
         })
-        .collect()
+        .collect();
+    let mut out: Vec<Failure> = starts
+        .iter()
+        .enumerate()
+        .map(|(n, &(at, name))| {
+            let end = starts.get(n + 1).map_or(body.len(), |next| next.0);
+            let block = body[at + 1..end].join("\n");
+            failure_from_block(name.to_string(), block.trim())
+        })
+        .collect();
+    for &name in &segment.summary {
+        if seen.insert(name) {
+            let block = panic_of(name).unwrap_or_default();
+            out.push(failure_from_block(name.to_string(), &block));
+        }
+    }
+    out
 }
 
 fn parse_cargo_test(stdout: &str, stderr: &str) -> Result<TestReport> {
@@ -377,27 +385,8 @@ fn parse_cargo_test(stdout: &str, stderr: &str) -> Result<TestReport> {
         anyhow::bail!("no 'test result:' line — not cargo test output");
     }
 
-    let mut failures: Vec<Failure> = cargo_test_blocks(stdout)
-        .into_iter()
-        .map(|(id, block)| failure_from_block(id, &block))
-        .collect();
-    // `--nocapture` prints no `---- name stdout ----` blocks: the names under
-    // `failures:` are all there is. Give each its Failure anyway, with the
-    // panic text found for that test's thread in either stream.
-    for name in failing_names(stdout) {
-        if failures.iter().any(|f| f.id == name) {
-            continue;
-        }
-        let block = stream_panic_block(stderr, &name)
-            .or_else(|| stream_panic_block(stdout, &name))
-            .unwrap_or_default();
-        failures.push(failure_from_block(name, &block));
-    }
-
-    let dead = dead_binary_failures(stdout, stderr);
-    failed += dead.len() as u64;
-    failures.extend(dead);
-
+    let (failures, dead) = failure_rows(stdout, stderr);
+    failed += dead;
     Ok(TestReport {
         runner: "cargo-test",
         total: passed + failed + ignored,
@@ -420,14 +409,20 @@ struct TestRun<'a> {
     /// The status in cargo's `Caused by:` block. libtest's own exit after
     /// failing tests (101) has none.
     status: Option<&'a str>,
-    /// What stderr held between the run's `Running` line and its error.
+    /// What stderr held after the run's `Running` line.
     output: Vec<&'a str>,
 }
 
-impl TestRun<'_> {
+impl<'a> TestRun<'a> {
+    /// Its stderr lines, without the blank ones.
+    fn said(&self) -> Vec<&'a str> {
+        let said = self.output.iter().copied();
+        said.filter(|l| !l.is_empty()).collect()
+    }
+
     /// Stderr text that libtest's own panic reports do not explain.
     fn printed_its_own(&self) -> bool {
-        !self.output.is_empty()
+        self.output.iter().any(|l| !l.is_empty())
             && !self
                 .output
                 .iter()
@@ -455,7 +450,10 @@ fn test_runs(stderr: &str) -> Vec<TestRun<'_>> {
         let indented = t.len() < line.len();
         if indented && (t.starts_with("Running ") || t.starts_with("Doc-tests ")) {
             if running {
-                runs.push(TestRun::default());
+                runs.push(TestRun {
+                    output: lines[start..i].to_vec(),
+                    ..TestRun::default()
+                });
             }
             (start, running) = (i + 1, true);
         } else if let Some(c) = rerun.captures(line) {
@@ -466,17 +464,16 @@ fn test_runs(stderr: &str) -> Vec<TestRun<'_>> {
             runs.push(TestRun {
                 spec: c.get(1).map(|m| m.as_str()),
                 status: cause.and_then(|c| c.get(1)).map(|m| m.as_str()),
-                output: lines[start.min(i)..i]
-                    .iter()
-                    .copied()
-                    .filter(|l| !l.is_empty())
-                    .collect(),
+                output: lines[start.min(i)..i].to_vec(),
             });
             (start, running) = (i + 1, false);
         }
     }
     if running {
-        runs.push(TestRun::default());
+        runs.push(TestRun {
+            output: lines[start..].to_vec(),
+            ..TestRun::default()
+        });
     }
     runs
 }
@@ -487,10 +484,80 @@ struct Segment<'a> {
     /// Whether the result line says `FAILED`; `None` when the binary died
     /// before printing one.
     result: Option<bool>,
+    /// What it printed, without its `running` and `test result:` lines.
+    lines: Vec<&'a str>,
     /// Tests marked `FAILED` as they ran.
     failed: Vec<&'a str>,
+    /// The names of the trailing `failures:` list.
+    summary: Vec<&'a str>,
+    /// Where in `lines` that list starts.
+    summary_at: usize,
     /// The report has a `---- name stdout ----` block, which libtest writes.
     libtest: bool,
+    /// Nothing ran after it.
+    last: bool,
+}
+
+/// The list a report ends with: where it starts, its heading and its names.
+fn trailing_list<'a>(lines: &[&'a str]) -> Option<(usize, &'a str, Vec<&'a str>)> {
+    let end = lines.iter().rposition(|l| !l.trim().is_empty())? + 1;
+    let at = lines[..end]
+        .iter()
+        .rposition(|l| !l.starts_with([' ', '\t']))?;
+    matches!(lines[at], "failures:" | "successes:").then(|| {
+        let names = lines[at + 1..end].iter().map(|l| l.trim()).collect();
+        (at, lines[at], names)
+    })
+}
+
+/// Where in a segment's report the reading is.
+#[derive(Default)]
+struct ReportState<'a> {
+    /// Past the first `successes:` or `failures:`: test output follows, which
+    /// may say anything.
+    started: bool,
+    in_failures: bool,
+    first_block: Option<&'a str>,
+}
+
+impl<'a> ReportState<'a> {
+    /// The summary of a segment ending at a `test result:` line here; `None`
+    /// when the line is only part of a test's output. A test can print a
+    /// whole report, but not one that lists the test whose block it is in.
+    fn summary(&self, lines: &[&'a str]) -> Option<(usize, Vec<&'a str>)> {
+        if !self.started {
+            return Some((lines.len(), Vec::new()));
+        }
+        match trailing_list(lines)? {
+            (at, "failures:", names)
+                if self.first_block.is_none_or(|first| names.contains(&first)) =>
+            {
+                Some((at, names))
+            }
+            (_, "successes:", _) if !self.in_failures => Some((lines.len(), Vec::new())),
+            _ => None,
+        }
+    }
+
+    fn read(&mut self, line: &'a str, segment: &mut Segment<'a>, failed_line: &Regex) {
+        if line == "failures:" {
+            (self.started, self.in_failures) = (true, true);
+        } else if line == "successes:" {
+            *self = ReportState {
+                started: true,
+                ..ReportState::default()
+            };
+        } else if self.started {
+            let block = block_name(line);
+            segment.libtest |= block.is_some();
+            if self.in_failures {
+                self.first_block = self.first_block.or(block);
+            }
+        } else if let Some(name) = failed_line.captures(line).and_then(|c| c.get(1)) {
+            segment.failed.push(name.as_str());
+        }
+        segment.lines.push(line);
+    }
 }
 
 /// The segments of `stdout`, and the lines outside all of them.
@@ -501,31 +568,42 @@ fn segments(stdout: &str) -> (Vec<Segment<'_>>, Vec<&str>) {
     let header = re(&HEADER, r"^(?:test .+ \.\.\. )?running \d+ tests?$");
     let failed_line = re(&FAILED_LINE, r"^test (.+?) \.\.\. FAILED$");
     let (mut out, mut stray) = (Vec::new(), Vec::new());
-    let mut open: Option<Segment> = None;
-    // Past `failures:` a segment holds test output, which may say anything.
-    let mut in_report = false;
+    let mut open = Segment::default();
+    // Whether `open` began with a `running N tests` line.
+    let mut headed = false;
+    let mut report = ReportState::default();
     for line in stdout.lines() {
-        if !in_report && header.is_match(line) {
-            out.extend(open.replace(Segment::default()));
-        } else if line == "failures:" || line == "successes:" {
-            in_report = open.is_some();
-        } else if line.starts_with("test result: ") {
-            let mut segment = open.take().unwrap_or_default();
-            segment.result = Some(line.starts_with("test result: FAILED"));
-            out.push(segment);
-            in_report = false;
-        } else if let Some(segment) = open.as_mut() {
-            segment.libtest |= in_report && line.starts_with("---- ");
-            if let Some(name) = failed_line.captures(line).and_then(|c| c.get(1)) {
-                if !in_report {
-                    segment.failed.push(name.as_str());
-                }
+        if !report.started && header.is_match(line) {
+            let unfinished = std::mem::take(&mut open);
+            if headed {
+                out.push(unfinished);
+            } else {
+                stray.extend(unfinished.lines);
             }
-        } else if !line.trim().is_empty() {
-            stray.push(line);
+            headed = true;
+        } else if let Some((summary_at, summary)) = line
+            .starts_with("test result: ")
+            .then(|| report.summary(&open.lines))
+            .flatten()
+        {
+            let mut segment = std::mem::take(&mut open);
+            segment.result = Some(line.starts_with("test result: FAILED"));
+            (segment.summary_at, segment.summary) = (summary_at, summary);
+            out.push(segment);
+            (headed, report) = (false, ReportState::default());
+        } else {
+            report.read(line, &mut open, failed_line);
         }
     }
-    out.extend(open);
+    if headed {
+        open.summary_at = open.lines.len();
+        out.push(open);
+    } else {
+        stray.extend(open.lines);
+    }
+    if let Some(segment) = out.last_mut() {
+        segment.last = true;
+    }
     (out, stray)
 }
 
@@ -546,7 +624,9 @@ fn pair_score(run: &TestRun, segment: &Segment) -> Option<u64> {
         (Some(_), Some(status), result) => result.is_none() && is_crash(status),
         _ => return None,
     };
-    Some(PAIR + u64::from(hint))
+    // cargo runs doc tests after everything else, so this outweighs the hints.
+    let doc_last = segment.last && run.spec.is_some_and(|s| s.ends_with("--doc"));
+    Some(PAIR + u64::from(hint) + 4 * u64::from(doc_last))
 }
 
 /// Score of `run` having printed no segment at all.
@@ -642,17 +722,31 @@ fn align(runs: &[TestRun], segments: &[Segment]) -> Alignment {
     }
 }
 
-/// The line of a dead binary's output that says why.
-fn death_reason<'a>(output: &[&'a str]) -> Option<&'a str> {
+/// The line of a dead binary's output that says why. A panic of a test in
+/// `failed` only failed that test.
+fn death_reason<'a>(output: &[&'a str], failed: &HashSet<&str>) -> Option<&'a str> {
     const MARKERS: &[&str] = &[
         "overflowed its stack",
         "fatal runtime error",
         "panicked at ",
     ];
-    let at = output
+    let of_failed_test = |line: &str| {
+        line.strip_prefix("thread '")
+            .and_then(|rest| rest.rsplit_once("' "))
+            .is_some_and(|(name, _)| failed.contains(name))
+    };
+    output
         .iter()
-        .position(|l| MARKERS.iter().any(|m| l.contains(m)))?;
-    Some(output[at])
+        .copied()
+        .find(|l| MARKERS.iter().any(|m| l.contains(m)) && !of_failed_test(l))
+}
+
+/// The name libtest gives a test, from its `test <name> ... FAILED` line.
+fn test_name(line: &str) -> &str {
+    [" - should panic", " - compile fail", " - compile"]
+        .iter()
+        .find_map(|suffix| line.strip_suffix(suffix))
+        .unwrap_or(line)
 }
 
 /// The last `DEAD_TRACE_LINES` of `lines`, with a marker for the rest.
@@ -675,9 +769,9 @@ fn unexplained(id: String, msg: String, trace: Vec<String>) -> Failure {
     }
 }
 
-fn target_failure(spec: &str, output: &[&str], why: String) -> Failure {
+fn target_failure(spec: &str, output: &[&str], why: String, failed: &HashSet<&str>) -> Failure {
     let mut msg = why;
-    if let Some(reason) = death_reason(output) {
+    if let Some(reason) = death_reason(output, failed) {
         msg.push_str("; ");
         msg.push_str(reason);
     }
@@ -686,7 +780,12 @@ fn target_failure(spec: &str, output: &[&str], why: String) -> Failure {
 
 /// Failed targets whose stdout shows no result of their own. One that must
 /// have printed a `FAILED` result is already counted by it.
-fn unreported_targets(runs: &[TestRun], alignment: &Alignment, stray: &[&str]) -> Vec<Failure> {
+fn unreported_targets(
+    runs: &[TestRun],
+    segments: &[Segment],
+    alignment: &Alignment,
+    loose: &[&str],
+) -> Vec<Failure> {
     let mut out = Vec::new();
     // Silent targets that may or may not be the one without a result.
     let mut unsure: Vec<usize> = Vec::new();
@@ -702,15 +801,22 @@ fn unreported_targets(runs: &[TestRun], alignment: &Alignment, stray: &[&str]) -
                 } else {
                     "test target exited with"
                 };
-                out.push(target_failure(spec, &run.output, format!("{why} {status}")));
+                // Tests its segment marked `FAILED` before it ended.
+                let failed: HashSet<&str> = segments
+                    .iter()
+                    .zip(&alignment.owner)
+                    .filter(|(_, owner)| **owner == Some(i))
+                    .flat_map(|(segment, _)| segment.failed.iter().map(|l| test_name(l)))
+                    .collect();
+                let why = format!("{why} {status}");
+                out.push(target_failure(spec, &run.said(), why, &failed));
             }
             None if printed.nothing && printed.failed_result => unsure.push(i),
             None if printed.nothing => {
                 let why = "test target failed with no result".to_string();
-                let mut failure = target_failure(spec, &run.output, why);
-                if run.output.is_empty() {
-                    failure.trace = tail(stray);
-                }
+                let mut failure = target_failure(spec, &run.said(), why, &HashSet::new());
+                let printed: Vec<String> = loose.iter().map(|l| format!("stdout: {l}")).collect();
+                failure.trace.extend(tail(&printed));
                 out.push(failure);
             }
             _ => {}
@@ -719,10 +825,10 @@ fn unreported_targets(runs: &[TestRun], alignment: &Alignment, stray: &[&str]) -
     let lone = unsure.iter().filter(|&&i| alignment.lone[i]).count();
     if lone > 0 {
         let specs: Vec<&str> = unsure.iter().filter_map(|&i| runs[i].spec).collect();
-        let mut lines: Vec<String> = stray.iter().map(|l| format!("stdout: {l}")).collect();
+        let mut lines: Vec<String> = loose.iter().map(|l| format!("stdout: {l}")).collect();
         for &i in &unsure {
             let spec = runs[i].spec.unwrap_or_default();
-            lines.extend(runs[i].output.iter().map(|l| format!("{spec}: {l}")));
+            lines.extend(runs[i].said().iter().map(|l| format!("{spec}: {l}")));
         }
         let msg = format!(
             "a test target failed with no result, one of: {}",
@@ -737,51 +843,108 @@ fn unreported_targets(runs: &[TestRun], alignment: &Alignment, stray: &[&str]) -
 }
 
 /// Tests a binary marked `FAILED` before it died, so never summarised.
-fn lost_tests(runs: &[TestRun], segments: &[Segment], alignment: &Alignment) -> Vec<Failure> {
+fn lost_tests(
+    segment: &Segment,
+    run: Option<&TestRun>,
+    panic_of: &mut impl FnMut(&str) -> Option<String>,
+) -> Vec<Failure> {
+    let target = run
+        .and_then(|r| r.spec)
+        .map(|spec| format!(" (`{spec}`)"))
+        .unwrap_or_default();
+    let ended = match run.and_then(|r| r.status) {
+        Some(status) if !is_crash(status) => format!("its test target exited with {status}"),
+        _ => "its test binary died".to_string(),
+    };
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
-    for (segment, owner) in segments.iter().zip(&alignment.owner) {
-        if segment.result.is_some() {
+    for line in &segment.failed {
+        let name = test_name(line);
+        if !seen.insert(name) {
             continue;
         }
-        let run = owner.map(|i| &runs[i]);
-        let target = run
-            .and_then(|r| r.spec)
-            .map(|spec| format!(" (`{spec}`)"))
-            .unwrap_or_default();
-        let ended = match run.and_then(|r| r.status) {
-            Some(status) if !is_crash(status) => {
-                format!("its test target exited with {status}")
+        out.push(match panic_of(name) {
+            Some(block) => {
+                let mut failure = failure_from_block(name.to_string(), &block);
+                failure.msg = format!("{}; then {ended}{target}", failure.msg);
+                failure
             }
-            _ => "its test binary died".to_string(),
-        };
-        let mut seen = HashSet::new();
-        for line in &segment.failed {
-            let name = [" - should panic", " - compile fail", " - compile"]
-                .iter()
-                .find_map(|suffix| line.strip_suffix(suffix))
-                .unwrap_or(line);
-            if seen.insert(name) {
-                let msg =
-                    format!("failed before {ended}, so its message was never printed{target}");
-                out.push(unexplained(name.to_string(), msg, Vec::new()));
-            }
-        }
+            None => unexplained(
+                name.to_string(),
+                format!("failed before {ended}, so its message was never printed{target}"),
+                Vec::new(),
+            ),
+        });
     }
     out
 }
 
-/// Failures the `test result:` lines cannot show, each test binary judged by
-/// its own part of stdout.
-fn dead_binary_failures(stdout: &str, stderr: &str) -> Vec<Failure> {
+/// Whether libtest wrote `line` to say how one test went.
+fn is_test_line(line: &str) -> bool {
+    line.starts_with("test ")
+        && (line.ends_with(" ... ok")
+            || line.ends_with(" ... FAILED")
+            || line.contains(" ... ignored"))
+}
+
+/// Every failure row, each test binary judged by its own part of stdout and of
+/// stderr, and how many of them no `test result:` line counts.
+fn failure_rows(stdout: &str, stderr: &str) -> (Vec<Failure>, u64) {
     let runs = test_runs(stderr);
-    if runs.iter().all(|r| r.spec.is_none()) {
-        return Vec::new();
-    }
     let (segments, stray) = segments(stdout);
     let alignment = align(&runs, &segments);
-    let mut out = unreported_targets(&runs, &alignment, &stray);
-    out.extend(lost_tests(&runs, &segments, &alignment));
-    out
+    let (mut rows, mut lost) = (Vec::new(), Vec::new());
+    // For a segment no run could be tied to: all of stderr, taken in order.
+    let mut unowned: Option<Panics> = None;
+    for (segment, owner) in segments.iter().zip(&alignment.owner) {
+        let run = owner.map(|i| &runs[i]);
+        let (mut on_stderr, mut on_stdout) = (None, None);
+        let mut panic_of = |name: &str| {
+            let printed = match run {
+                Some(run) => {
+                    on_stderr.get_or_insert_with(|| Panics::on_stderr(&run.output.join("\n")))
+                }
+                None => unowned.get_or_insert_with(|| Panics::on_stderr(stderr)),
+            };
+            printed.take(name).or_else(|| {
+                on_stdout
+                    .get_or_insert_with(|| Panics::on_stdout(&segment.lines.join("\n")))
+                    .take(name)
+            })
+        };
+        if segment.result.is_none() {
+            lost.extend(lost_tests(segment, run, &mut panic_of));
+            continue;
+        }
+        let mut reported = reported_failures(segment, &mut panic_of);
+        // No block and no panic by name (a doctest panics on `main`): show
+        // what the binary wrote to stderr.
+        if let Some(run) = run {
+            // Labelled: the lines are the binary's, maybe not this test's.
+            let spec = run.spec.map(|s| format!("{s}: ")).unwrap_or_default();
+            let said: Vec<String> = run.said().iter().map(|l| format!("{spec}{l}")).collect();
+            let said = tail(&said);
+            for failure in reported.iter_mut().filter(|f| f.trace.is_empty()) {
+                failure.trace.clone_from(&said);
+            }
+        }
+        rows.append(&mut reported);
+    }
+    if runs.iter().all(|r| r.spec.is_none()) {
+        return (rows, 0);
+    }
+    // Output outside every report: `harness = false` text ends up here.
+    let unfinished = segments.iter().filter(|s| s.result.is_none());
+    let loose: Vec<&str> = stray
+        .into_iter()
+        .chain(unfinished.flat_map(|s| s.lines.iter().copied()))
+        .filter(|l| !l.trim().is_empty() && !is_test_line(l))
+        .collect();
+    let mut dead = unreported_targets(&runs, &segments, &alignment, &loose);
+    dead.extend(lost);
+    let count = dead.len() as u64;
+    rows.extend(dead);
+    (rows, count)
 }
 
 /// `--- STDOUT: <name> ---` / `--- STDERR: <name> ---` blocks, merged per
@@ -1468,6 +1631,181 @@ Caused by:
 ";
         let r = parse_test(stdout, stderr);
         assert_eq!(ids(&r), ["t", "--test h"]);
+    }
+
+    /// One binary's report of failing tests, as libtest prints it.
+    fn failing_segment(tests: &[(&str, &str)]) -> String {
+        let n = tests.len();
+        let mut out = format!("\nrunning {n} tests\n");
+        for (name, _) in tests {
+            out.push_str(&format!("test {name} ... FAILED\n"));
+        }
+        out.push_str("\nfailures:\n\n");
+        for (name, text) in tests.iter().filter(|(_, text)| !text.is_empty()) {
+            out.push_str(&format!("---- {name} stdout ----\n{text}\n\n"));
+        }
+        out.push_str("\nfailures:\n");
+        for (name, _) in tests {
+            out.push_str(&format!("    {name}\n"));
+        }
+        out.push_str(&format!(
+            "\ntest result: FAILED. 0 passed; {n} failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+        ));
+        out
+    }
+
+    const CRASHED: &str = "\nCaused by:\n  process didn't exit successfully: `/t/crash` (signal: 6, SIGABRT: process abort signal)\n";
+
+    #[test]
+    fn a_silent_target_after_a_crashed_one_keeps_its_output() {
+        let stdout = format!(
+            "{PASSED_ONE}\nrunning 1 test\ntest boom ... OWNFAIL reason\n{}",
+            failing_segment(&[("src/lib.rs - f (line 3)", "DOCFAIL")])
+        );
+        let stderr = format!(
+            "     Running tests/a.rs (target/debug/deps/a-1)
+     Running tests/crash.rs (target/debug/deps/crash-1)
+error: test failed, to rerun pass `--test crash`
+{CRASHED}     Running tests/own.rs (target/debug/deps/own-1)
+error: test failed, to rerun pass `--test own`
+   Doc-tests demo
+error: doctest failed, to rerun pass `--doc`
+"
+        );
+        let r = parse_test(&stdout, &stderr);
+        assert_eq!(
+            ids(&r),
+            ["src/lib.rs - f (line 3)", "--test crash", "--test own"]
+        );
+        let own = failure(&r, "--test own");
+        assert!(
+            own.trace.iter().any(|l| l.contains("OWNFAIL reason")),
+            "{own:?}"
+        );
+    }
+
+    #[test]
+    fn nocapture_doc_tests_keep_their_result_and_their_output() {
+        // Real layout: the doctest's panic is on stderr, under `thread 'main'`.
+        let stdout = format!(
+            "{PASSED_ONE}\nOWNFAIL reason\n{}",
+            failing_segment(&[("src/lib.rs - f (line 1)", "")])
+        );
+        let stderr = "     Running tests/a.rs (target/debug/deps/a-1)
+     Running tests/own.rs (target/debug/deps/own-1)
+error: test failed, to rerun pass `--test own`
+   Doc-tests demo
+Test executable failed (exit status: 101).
+
+stderr:
+
+thread 'main' (1) panicked at src/lib.rs:3:1:
+DOCFAIL
+
+error: doctest failed, to rerun pass `--doc`
+";
+        let r = parse_test(&stdout, stderr);
+        assert_eq!(ids(&r), ["src/lib.rs - f (line 1)", "--test own"]);
+        let doc = &r.failures[0];
+        assert!(doc.trace.iter().any(|l| l == "--doc: DOCFAIL"), "{doc:?}");
+    }
+
+    #[test]
+    fn show_output_of_a_passing_namesake_adds_no_row() {
+        let passing = "\nrunning 1 test\ntest tests::dup ... ok\n\nsuccesses:\n\n---- tests::dup stdout ----\nB passes\n\n\nsuccesses:\n    tests::dup\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n";
+        let stdout = format!(
+            "{}{passing}",
+            failing_segment(&[(
+                "tests::dup",
+                "thread 'tests::dup' panicked at src/lib.rs:1:1:\nLIBDUP"
+            )])
+        );
+        let r = parse_test(&stdout, "");
+        assert_eq!(ids(&r), ["tests::dup"]);
+        assert_eq!(r.failures[0].msg, "LIBDUP");
+    }
+
+    #[test]
+    fn nocapture_lists_a_failure_of_the_same_name_in_each_binary() {
+        let stdout = format!(
+            "{}{}",
+            failing_segment(&[("tests::dup", "")]),
+            failing_segment(&[("tests::dup", "")])
+        );
+        let stderr = "     Running unittests src/lib.rs (target/debug/deps/demo-1)
+thread 'tests::dup' (1) panicked at src/lib.rs:1:1:
+LIBDUP
+error: test failed, to rerun pass `--lib`
+     Running tests/a.rs (target/debug/deps/a-1)
+thread 'tests::dup' (2) panicked at tests/a.rs:1:32:
+ADUP
+error: test failed, to rerun pass `--test a`
+";
+        let r = parse_test(&stdout, stderr);
+        let rows: Vec<(&str, &str)> = r
+            .failures
+            .iter()
+            .map(|f| (f.loc.as_str(), f.msg.as_str()))
+            .collect();
+        assert_eq!(
+            rows,
+            [("src/lib.rs:1:1", "LIBDUP"), ("tests/a.rs:1:32", "ADUP")]
+        );
+    }
+
+    #[test]
+    fn a_lost_test_shows_the_panic_nocapture_printed() {
+        let stdout = format!("{PASSED_ONE}\nrunning 2 tests\ntest a_bad ... FAILED\ntest z ... ");
+        let stderr = format!(
+            "     Running tests/a.rs (target/debug/deps/a-1)
+     Running tests/crash.rs (target/debug/deps/crash-1)
+thread 'a_bad' (1) panicked at tests/crash.rs:2:5:
+ABAD
+error: test failed, to rerun pass `--test crash`
+{CRASHED}"
+        );
+        let r = parse_test(&stdout, &stderr);
+        let f = failure(&r, "a_bad");
+        assert_eq!(f.loc, "tests/crash.rs:2:5");
+        assert!(f.msg.starts_with("ABAD"), "{}", f.msg);
+        assert!(!f.msg.contains("never printed"), "{}", f.msg);
+        // `a_bad` failed like any test; it is not why the binary died.
+        let crash = failure(&r, "--test crash");
+        assert!(!crash.msg.contains("a_bad"), "{}", crash.msg);
+    }
+
+    #[test]
+    fn nocapture_keeps_a_panic_message_that_looks_like_a_report() {
+        let stderr = "     Running tests/a.rs (target/debug/deps/a-1)
+thread 'real' panicked at src/lib.rs:3:1:
+before
+failures:
+    fake::name
+after
+error: test failed, to rerun pass `--test a`
+";
+        let r = parse_test(&failing_segment(&[("real", "")]), stderr);
+        assert_eq!(ids(&r), ["real"]);
+        assert!(
+            r.failures[0].msg.ends_with("after"),
+            "{}",
+            r.failures[0].msg
+        );
+    }
+
+    #[test]
+    fn a_report_inside_a_panic_message_adds_no_row() {
+        let inner = failing_segment(&[("fake::name", "")]);
+        let text = format!(
+            "thread 'real' panicked at src/lib.rs:3:1:\nbefore\nfailures:\n    fake::name\n{inner}\nafter"
+        );
+        let r = parse_test(&failing_segment(&[("real", &text)]), "");
+        assert_eq!(ids(&r), ["real"]);
+        assert!(
+            r.failures[0].trace.iter().any(|l| l.trim() == "after"),
+            "{:?}",
+            r.failures[0]
+        );
     }
 
     #[test]
