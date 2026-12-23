@@ -68,7 +68,9 @@ Notes and knobs:
   kubectl, terraform, gh, aws), mutating subcommands and modes
   (`cargo publish`, `npm install`, `--fix`, `jest -u`, `--init`), xcodebuild
   modes other than build, test and clean, and the deploy, publish, sign and
-  watch forms the hook recognises never do. A task name that avoids every
+  watch forms the hook recognises never do. Neither does a package that `npx`
+  or `uvx` would fetch under a name outside a short list, or a flag known to
+  upload output or load code. A task name that avoids every
   word the hook knows is a residual (see
   [usage.md](usage.md#what-the-hook-will-not-auto-approve)). Output is never
   larger than the raw run: byte-identical at worst, and a dropped
