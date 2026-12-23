@@ -1,0 +1,295 @@
+stderr | hook.test.js > prints a summary of its own
+⎯⎯⎯ Failed Suites 1 ⎯⎯⎯
+
+ FAIL  hook.test.js > printed by a test
+Error: not real
+
+⎯⎯⎯[1/1]⎯
+
+stderr | same.test.js > noisy
+ FAIL  some/other.js > x
+
+stderr | same.test.js > noisy
+ FAIL  some/other.js > x
+
+
+⎯⎯⎯⎯⎯⎯ Failed Suites 1 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  |p1| hook.test.js > only hook
+Error: hook only
+ ❯ hook.test.js:2:27
+      1| describe('only hook', () => {
+      2|   beforeAll(() => { throw new Error('hook only'); });
+       |                           ^
+      3|   test('never', () => {});
+      4| });
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[1/17]⎯
+
+
+⎯⎯⎯⎯⎯⎯ Failed Tests 16 ⎯⎯⎯⎯⎯⎯⎯
+
+ FAIL  |p1| same.test.js > who
+AssertionError: expected { …(2) } to deeply equal { …(2) }
+
+- Expected
++ Received
+
+  {
+    "pad": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+-   "who": "NOBODY",
++   "who": "ONE",
+  }
+
+ ❯ same.test.js:5:41
+      3| // Two projects: one first message line, two different diffs.
+      4| test('who', () => {
+      5|   expect({ pad, who: process.env.WHO }).toEqual({ pad, who: 'NOBODY' }…
+       |                                         ^
+      6| });
+      7|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[2/17]⎯
+
+ FAIL  |p1| same.test.js > row
+ FAIL  |p1| same.test.js > row
+AssertionError: expected { …(2) } to deeply equal { …(2) }
+
+- Expected
++ Received
+
+  {
+-   "got": "z",
++   "got": "a",
+    "pad": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  }
+
+ ❯ same.test.js:10:24
+      8| // Vitest merges the first and third error, so block order is not test…
+      9| test.each(['a', 'b', 'a'])('row', (got) => {
+     10|   expect({ pad, got }).toEqual({ pad, got: 'z' });
+       |                        ^
+     11| });
+     12|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[3/17]⎯
+
+ FAIL  |p1| same.test.js > row
+AssertionError: expected { …(2) } to deeply equal { …(2) }
+
+- Expected
++ Received
+
+  {
+-   "got": "z",
++   "got": "b",
+    "pad": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  }
+
+ ❯ same.test.js:10:24
+      8| // Vitest merges the first and third error, so block order is not test…
+      9| test.each(['a', 'b', 'a'])('row', (got) => {
+     10|   expect({ pad, got }).toEqual({ pad, got: 'z' });
+       |                        ^
+     11| });
+     12|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[4/17]⎯
+
+ FAIL  |p1| same.test.js > only
+Error: ONLY_ONE
+ ❯ same.test.js:14:9
+     12|
+     13| test('only', () => {
+     14|   throw new Error(`ONLY_${process.env.WHO}`);
+       |         ^
+     15| });
+     16|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[5/17]⎯
+
+ FAIL  |p1| same.test.js >  lead space
+AssertionError: expected 1 to be 2 // Object.is equality
+
+- Expected
++ Received
+
+- 2
++ 1
+
+ ❯ same.test.js:18:13
+     16|
+     17| test(' lead space', () => {
+     18|   expect(1).toBe(2);
+       |             ^
+     19| });
+     20|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[6/17]⎯
+
+ FAIL  |p1| same.test.js > nested props
+Error: TOP
+ ❯ same.test.js:25:9
+     23|   const detail = 'a long property value that takes its own line';
+     24|   const mid = Object.assign(new Error('MIDDLE', { cause: root }), { fi…
+     25|   throw new Error('TOP', { cause: mid });
+       |         ^
+     26| });
+     27|
+
+Caused by: Error: MIDDLE
+ ❯ same.test.js:24:29
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯
+Serialized Error: { first: 'a long property value that takes its own line', second: 'a long property value that takes its own line', third: 'a long property value that takes its own line' }
+Caused by: Error: ROOTDB
+ ❯ same.test.js:22:16
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[7/17]⎯
+
+ FAIL  |p1| same.test.js > noisy
+Error: first
+ FAIL  invented.js > from a message
+last
+ ❯ same.test.js:30:9
+     28| test('noisy', () => {
+     29|   console.error(' FAIL  some/other.js > x');
+     30|   throw new Error('first\n FAIL  invented.js > from a message\nlast');
+       |         ^
+     31| });
+     32|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[8/17]⎯
+
+ FAIL  |p2| same.test.js > who
+AssertionError: expected { …(2) } to deeply equal { …(2) }
+
+- Expected
++ Received
+
+  {
+    "pad": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+-   "who": "NOBODY",
++   "who": "TWO",
+  }
+
+ ❯ same.test.js:5:41
+      3| // Two projects: one first message line, two different diffs.
+      4| test('who', () => {
+      5|   expect({ pad, who: process.env.WHO }).toEqual({ pad, who: 'NOBODY' }…
+       |                                         ^
+      6| });
+      7|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[9/17]⎯
+
+ FAIL  |p2| same.test.js > row
+ FAIL  |p2| same.test.js > row
+AssertionError: expected { …(2) } to deeply equal { …(2) }
+
+- Expected
++ Received
+
+  {
+-   "got": "z",
++   "got": "a",
+    "pad": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  }
+
+ ❯ same.test.js:10:24
+      8| // Vitest merges the first and third error, so block order is not test…
+      9| test.each(['a', 'b', 'a'])('row', (got) => {
+     10|   expect({ pad, got }).toEqual({ pad, got: 'z' });
+       |                        ^
+     11| });
+     12|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[10/17]⎯
+
+ FAIL  |p2| same.test.js > row
+AssertionError: expected { …(2) } to deeply equal { …(2) }
+
+- Expected
++ Received
+
+  {
+-   "got": "z",
++   "got": "b",
+    "pad": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+  }
+
+ ❯ same.test.js:10:24
+      8| // Vitest merges the first and third error, so block order is not test…
+      9| test.each(['a', 'b', 'a'])('row', (got) => {
+     10|   expect({ pad, got }).toEqual({ pad, got: 'z' });
+       |                        ^
+     11| });
+     12|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[11/17]⎯
+
+ FAIL  |p2| same.test.js > only
+Error: ONLY_TWO
+ ❯ same.test.js:14:9
+     12|
+     13| test('only', () => {
+     14|   throw new Error(`ONLY_${process.env.WHO}`);
+       |         ^
+     15| });
+     16|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[12/17]⎯
+
+ FAIL  |p2| same.test.js >  lead space
+AssertionError: expected 1 to be 2 // Object.is equality
+
+- Expected
++ Received
+
+- 2
++ 1
+
+ ❯ same.test.js:18:13
+     16|
+     17| test(' lead space', () => {
+     18|   expect(1).toBe(2);
+       |             ^
+     19| });
+     20|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[13/17]⎯
+
+ FAIL  |p2| same.test.js > nested props
+Error: TOP
+ ❯ same.test.js:25:9
+     23|   const detail = 'a long property value that takes its own line';
+     24|   const mid = Object.assign(new Error('MIDDLE', { cause: root }), { fi…
+     25|   throw new Error('TOP', { cause: mid });
+       |         ^
+     26| });
+     27|
+
+Caused by: Error: MIDDLE
+ ❯ same.test.js:24:29
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯
+Serialized Error: { first: 'a long property value that takes its own line', second: 'a long property value that takes its own line', third: 'a long property value that takes its own line' }
+Caused by: Error: ROOTDB
+ ❯ same.test.js:22:16
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[14/17]⎯
+
+ FAIL  |p2| same.test.js > noisy
+Error: first
+ FAIL  invented.js > from a message
+last
+ ❯ same.test.js:30:9
+     28| test('noisy', () => {
+     29|   console.error(' FAIL  some/other.js > x');
+     30|   throw new Error('first\n FAIL  invented.js > from a message\nlast');
+       |         ^
+     31| });
+     32|
+
+⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯⎯[15/17]⎯
+
