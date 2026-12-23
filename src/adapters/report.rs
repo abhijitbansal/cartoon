@@ -348,6 +348,16 @@ fn is_noise_frame_in(line: &str, dirs: &[String]) -> bool {
         || NOISE.iter().any(|n| rel.contains(n))
 }
 
+/// `at fn (a.js:1:2)`, `at a.B.run(B.java:7)`, `at X() in A.cs:line 3`.
+fn is_positioned_frame(t: &str) -> bool {
+    let digits_after = |s: &str, mark: &str| {
+        s.rsplit_once(mark)
+            .is_some_and(|(_, n)| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+    };
+    let at = t.strip_suffix(')').unwrap_or(t);
+    t.starts_with("at ") && (digits_after(at, ":") || digits_after(at, ":line "))
+}
+
 /// Keep user-code frames, drop framework internals, drop blank lines and
 /// caret-only marker lines (^^^^) that point into dropped source context.
 pub fn trim_trace(raw: &str) -> Vec<String> {
@@ -370,8 +380,12 @@ fn trim_trace_in(raw: &str, dirs: &[String]) -> Vec<String> {
         // frame they follow is framework noise.
         let is_pytest_error = t.starts_with("E ");
         // Source printed under a dropped python header goes with it, even a
-        // line that reads like a JavaScript frame.
-        if skip_below.is_some_and(|header| indent > header) && !is_pytest_error {
+        // line that starts like a JavaScript frame. A frame with a position
+        // is real: a message can quote a python traceback above its stack.
+        if skip_below.is_some_and(|header| indent > header)
+            && !is_pytest_error
+            && !is_positioned_frame(t)
+        {
             continue;
         }
         if t.starts_with("at ") {
@@ -799,6 +813,21 @@ mod tests {
     fn trim_trace_drops_an_at_line_inside_a_dropped_python_frame() {
         let raw = "  File \"/v/site-packages/x.py\", line 1, in f\n    at = foo()\nValueError: bad";
         assert_eq!(trim_trace(raw), vec!["ValueError: bad"]);
+    }
+
+    #[test]
+    fn trim_trace_keeps_real_frames_under_a_python_header_quoted_by_a_message() {
+        let raw = "Error: cmd\n  File \"/v/site-packages/lib/x.py\", line 9, in g\n    at Object.<anonymous> (a.test.js:5:47)\n    at a.test.js:6:1\n    at App.Run() in /src/App.cs:line 12\n    at a.B.run(B.java:7)";
+        assert_eq!(
+            trim_trace(raw),
+            vec![
+                "Error: cmd",
+                "at Object.<anonymous> (a.test.js:5:47)",
+                "at a.test.js:6:1",
+                "at App.Run() in /src/App.cs:line 12",
+                "at a.B.run(B.java:7)",
+            ]
+        );
     }
 
     #[test]
