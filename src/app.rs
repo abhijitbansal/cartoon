@@ -52,8 +52,8 @@ pub fn run_wrap(argv: &[String], opts: &WrapOpts, cfg: &Config) -> Result<i32> {
     };
     let code = runner::exit_code(&run.captured.status);
     if let Some(path) = &opts.junit {
-        if let Some(rendered) = harvest_junit(path, &argv[0], started, cfg) {
-            let candidate = Some((rendered, "junit"));
+        if let Some(rendered) = harvest_junit(path, &argv[0], started, code, cfg) {
+            let candidate = Some((with_exit_code(rendered, code), "junit"));
             return Ok(emit_generic(
                 argv,
                 &run,
@@ -79,11 +79,14 @@ pub fn run_wrap(argv: &[String], opts: &WrapOpts, cfg: &Config) -> Result<i32> {
 /// `--junit <path>` / `[command.X] junit`: render the JUnit XML the command
 /// wrote as a test report. A directory means every `*.xml` in it (gradle
 /// writes one per class), merged. A file older than this run is stale (the
-/// command failed before writing it) and is ignored with a warning.
+/// command failed before writing it) and is ignored with a warning. A failed
+/// run whose results show no failure failed for some other reason, which only
+/// its output can tell: no report then, also with a warning.
 fn harvest_junit(
     path: &Path,
     runner_name: &str,
     started: std::time::SystemTime,
+    code: i32,
     cfg: &Config,
 ) -> Option<String> {
     let files: Vec<PathBuf> = if path.is_dir() {
@@ -132,13 +135,23 @@ fn harvest_junit(
     let reports: Vec<_> = fresh
         .iter()
         .filter_map(|f| {
-            let xml = std::fs::read_to_string(f).ok()?;
+            // A stray byte in captured output must not hide a results file.
+            let xml = std::fs::read(f)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .map_err(|e| eprintln!("cartoon: skipping {}: {e}", f.display()))
+                .ok()?;
             adapters::pytest::parse_junit_named(&xml, runner)
                 .map_err(|e| eprintln!("cartoon: skipping {}: {e}", f.display()))
                 .ok()
         })
         .collect();
     let merged = adapters::report::merge(reports)?;
+    if !sniff::explains_exit(&merged, code) {
+        eprintln!(
+            "cartoon: --junit results show no failure but the command exited {code}; showing its output instead"
+        );
+        return None;
+    }
     Some(adapters::report::render(&merged, cfg.trace_lines))
 }
 
@@ -155,7 +168,8 @@ fn transform_emit_record(
     // Output that arrived without a matching argv0 (a wrapper script running
     // xcodebuild, JUnit XML on stdout) still gets a structured rendering.
     let c = &run.captured;
-    let candidate = sniff::sniff(&c.stdout, &c.stderr, code);
+    let candidate = sniff::sniff(&c.stdout, &c.stderr, code)
+        .map(|(report, mode)| (with_exit_code(report, code), mode));
     emit_generic(argv, run, code, candidate, level, cfg, None, merge)
 }
 
@@ -190,6 +204,14 @@ fn lossy_allowed(archived: Option<&archive::RunRef>, cfg: &Config) -> bool {
 
 fn footer(v: serde_json::Value) -> String {
     format!("\n{}", toon::encode(&v))
+}
+
+/// `report` plus the exit code of a failed run.
+fn with_exit_code(mut report: String, code: i32) -> String {
+    if code != 0 {
+        report.push_str(&footer(json!({ "exit_code": code })));
+    }
+    report
 }
 
 fn raw_log_footer(dir: &Path) -> String {
@@ -983,9 +1005,8 @@ fn window_large(text: &str) -> Option<String> {
     if text.len() <= WINDOW_THRESHOLD_BYTES {
         return None;
     }
-    let head_end = text[..WINDOW_HEAD_BYTES]
-        .rfind('\n')
-        .map_or(WINDOW_HEAD_BYTES, |i| i + 1);
+    let head_max = crate::linecut::floor_char_boundary(text, WINDOW_HEAD_BYTES);
+    let head_end = text[..head_max].rfind('\n').map_or(head_max, |i| i + 1);
     let mut tail_start = text.len() - WINDOW_TAIL_BYTES;
     while !text.is_char_boundary(tail_start) {
         tail_start += 1;
@@ -1136,5 +1157,13 @@ mod tests {
         assert!(cannot_execute(&e(libc::EISDIR)));
         assert!(cannot_execute(&e(libc::ENOEXEC)));
         assert!(!cannot_execute(&e(libc::ENOENT)));
+    }
+
+    #[test]
+    fn window_cut_inside_a_multibyte_character_does_not_panic() {
+        assert_ne!(WINDOW_HEAD_BYTES % 3, 0);
+        let text = "\u{23af}".repeat(WINDOW_THRESHOLD_BYTES / 3 + 10);
+        assert!(!text.is_char_boundary(WINDOW_HEAD_BYTES));
+        assert!(window_large(&text).is_some());
     }
 }

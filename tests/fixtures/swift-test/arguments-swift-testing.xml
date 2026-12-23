@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="TestResults" errors="0" tests="3" failures="4" skipped="0" time="0.000958042">
+    <testcase classname="LibTests" name="shownA()" time="0.0005955" >
+      <failure message="Expectation failed: Bool(false) (error)" />
+    </testcase>
+    <testcase classname="LibTests" name="many(_:)" time="0.000582083" >
+      <failure message="Expectation failed: i == 1 (error)" />
+      <failure message="Expectation failed: i == 1 (error)" />
+    </testcase>
+    <testcase classname="LibTests" name="shownB()" time="0.00060175" >
+      <failure message="Expectation failed: Bool(false) (error)" />
+    </testcase>
+  </testsuite>
+</testsuites>

@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="TestResults" errors="0" tests="13" failures="12" skipped="0" time="0.003587333">
+    <testcase classname="LibTests" name="warns()" time="8.25e-05" />
+    <testcase classname="LibTests" name="shownA()" time="0.000212625" >
+      <failure message="Expectation failed: Bool(false) (error)" />
+    </testcase>
+    <testcase classname="LibTests" name="many(_:)" time="0.000557667" >
+      <failure message="Expectation failed: i == 1 (error)" />
+      <failure message="Expectation failed: i == 1 (error)" />
+    </testcase>
+    <testcase classname="LibTests" name="stCrash()" time="0.000219833" />
+    <testcase classname="LibTests.Other" name="inner()" time="0.000106042" >
+      <failure message="Expectation failed: add(0, 0) == 1 (error)" />
+    </testcase>
+    <testcase classname="LibTests.Outer" name="inner()" time="0.000135625" >
+      <failure message="Expectation failed: Bool(false) (error)" />
+    </testcase>
+    <testcase classname="LibTests" name="shownB()" time="4.4291e-05" >
+      <failure message="Expectation failed: Bool(false) (error)" />
+    </testcase>
+    <testcase classname="LibTests" name="named()" time="5.725e-05" >
+      <failure message="Expectation failed: add(1, 1) == 3 (error): multi&#10;line comment" />
+    </testcase>
+    <testcase classname="LibTests" name="thrower()" time="0.00039825" >
+      <failure message="Caught error: Boom() (error)" />
+    </testcase>
+    <testcase classname="LibTests" name="st()" time="0.000125333" >
+      <failure message="Issue recorded (error): issue one" />
+      <failure message="Expectation failed: add(2, 1) == 9 (error)" />
+    </testcase>
+    <testcase classname="LibTests" name="known()" time="0.00014675" />
+    <testcase classname="LibTests" name="two(n:s:)" time="0.000315541" >
+      <failure message="Expectation failed: n == 1 (error): bad c, d" />
+    </testcase>
+    <testcase classname="LibTests" name="par(_:)" time="0.000293042" >
+      <failure message="Expectation failed: i == 1 (error)" />
+    </testcase>
+  </testsuite>
+</testsuites>

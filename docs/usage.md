@@ -136,7 +136,9 @@ in config) renders the XML the command wrote as the same test report pytest
 gets: gradle, maven, `dotnet test --logger junit`, phpunit `--log-junit`,
 anything. A directory means every `*.xml` inside, merged. A file older than
 the run is stale (the build failed before tests ran) and is ignored with a
-warning so a green report never hides a red build.
+warning so a green report never hides a red build. The same goes for a
+command that exits non-zero although its results show no failure: you get its
+output, not the report.
 
 ## `--max-tokens`: a hard ceiling
 
@@ -219,8 +221,13 @@ Output that arrives without a matching adapter (a `./build.sh` that runs
 xcodebuild internally, fastlane's gym log, a runner printing JUnit XML to
 stdout) is recognized by shape: xcodebuild build/archive banners get the
 diagnostics table, XCTest's `Test Case ... passed/failed` protocol gets the
-test report, JUnit XML gets the test report. Parse-only, never changes the
-command, and the net-savings guard applies as always.
+test report (with Swift Testing issues in the same log), JUnit XML gets the
+test report. Parse-only, never changes the command, and the net-savings guard
+applies as always. A failed run is only turned into a report that shows a
+failure; otherwise its text is kept, because it says what went wrong. When a
+pipe (`xcodebuild ... | tee log`) or `cartoon ingest` lost the exit code, the
+log's own verdict is used: a `** ... FAILED **` banner, a failed suite or run,
+or a crash.
 
 ## `cartoon doctor`
 
@@ -429,12 +436,22 @@ Further limits, per tool:
   (also after `npm|pnpm|yarn|bun test --`), `--init` for jest, vitest,
   eslint, tsc and rspec, and `tsc --clean` are never wrapped.
   `pre-commit` is wrapped for `run` only. `npx`/`bunx`/`pnpx` launch only
-  `jest`, `vitest`, `tsc`, `eslint`.
+  `jest`, `vitest`, `tsc`, `eslint`, and `uvx` (or `uv tool run`)
+  only `pytest`, `ruff`, `mypy`, `pre-commit`. The name must match exactly;
+  any other package spec is refused.
 - Flags that load or run code from outside the project are refused per tool:
   `go test -exec/-toolexec`, `cargo --config/-Z/+toolchain`,
-  `make -f/-C/NAME=value`, `jest|vitest --config/--setupFiles`,
+  `make -f/-C/NAME=value`, `jest|vitest --config/--setupFiles`, `vitest --execArgv`,
   `pytest -p <plugin>/-c/--rootdir`, `mypy --config-file`,
-  `gradle -I/-D/-P`, `mvn -s/-f`, `dotnet -p:` and the like.
+  `gradle -I/-D/-P`, `mvn -s/-f`, `dotnet -p:` and the like. So is
+  `pytest --pastebin`, which uploads output, and an `@file` argument to a
+  tool that expands it, since the file can hold any of these flags.
+- `npm|pnpm|yarn|bun test` follow the pytest rules too, because the test
+  script may be pytest. They take no `@` argument at all, so
+  `pnpm test --filter @scope/pkg` gets the normal prompt.
+- After `cargo clippy --`, only `-D`, `-W`, `-A`, `-F` (or their long forms)
+  with one lint name, and `--no-deps`. Those arguments go to rustc, whose
+  other flags can choose the linker or load code.
 - xcodebuild is an allowlist: only the actions `test`,
   `test-without-building`, `build`, `build-for-testing` and `clean`, known
   build and test flags, and simulator or macOS destinations. Any mode switch

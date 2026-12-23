@@ -1,8 +1,9 @@
 use super::report::{Failure, TestReport};
-use super::{basename, is_python_module, Adapter, ParseOutcome, Prepared};
+use super::{basename, is_python_module, jvm_reports, Adapter, ParseOutcome, Prepared};
 use crate::runner::Captured;
 use anyhow::{Context, Result};
 use regex::Regex;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -25,6 +26,9 @@ const NON_TEST_FLAGS: &[&str] = &[
 
 /// Captured stdout/stderr/log lines attached to one failure, at most.
 const MAX_CAPTURED_LINES: usize = 10;
+/// Name prefix of the junit file we ask for, to tell it from the snapshot
+/// taken of a user's file.
+const OWN_REPORT: &str = "cartoon-junit-";
 
 impl Adapter for Pytest {
     fn name(&self) -> &'static str {
@@ -52,16 +56,15 @@ impl Adapter for Pytest {
         is_pytest && !argv.iter().any(|a| NON_TEST_FLAGS.contains(&a.as_str()))
     }
     fn prepare(&self, mut argv: Vec<String>) -> Prepared {
-        if user_junit_path(&argv).is_some() {
+        if let Some(user) = user_junit_path(&argv) {
             // The user wants the junit file themselves: parse() reads their
             // path rather than injecting a second one that would steal it.
-            return Prepared {
-                argv,
-                artifact: None,
-            };
+            // Note what it looks like now: an earlier run may have left it.
+            let artifact = jvm_reports::snapshot(&[user]);
+            return Prepared { argv, artifact };
         }
         let artifact = tempfile::Builder::new()
-            .prefix("cartoon-junit-")
+            .prefix(OWN_REPORT)
             .suffix(".xml")
             .tempfile()
             .ok();
@@ -89,12 +92,9 @@ impl Adapter for Pytest {
         Some(strip_injected_junit_line(&captured.stdout))
     }
     fn parse(&self, captured: &Captured, prepared: &Prepared) -> Result<ParseOutcome> {
-        let path = prepared
-            .artifact_path()
-            .or_else(|| user_junit_path(&prepared.argv))
-            .context("pytest adapter has no junit artifact")?;
+        let path = report_path(prepared)?;
         let xml = std::fs::read_to_string(&path).context("junit xml missing")?;
-        let mut report = parse_junit(&xml)?;
+        let mut report = parse_junit_with(&xml, "pytest", &captured.stdout)?;
         // Session-level outcomes the junit xml never records.
         add_session_failures(&mut report, &captured.stdout);
         Ok(ParseOutcome {
@@ -105,6 +105,22 @@ impl Adapter for Pytest {
             passthrough_stderr: (!captured.stderr.is_empty()).then(|| captured.stderr.clone()),
         })
     }
+}
+
+/// The junit file to read: the temp file we named, or the user's own when
+/// this run wrote it. A run that dies first leaves the previous run's file.
+fn report_path(prepared: &Prepared) -> Result<PathBuf> {
+    let ours = prepared.artifact_path().filter(|p| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(OWN_REPORT))
+    });
+    if let Some(path) = ours {
+        return Ok(path);
+    }
+    let user = user_junit_path(&prepared.argv).context("pytest adapter has no junit artifact")?;
+    let written = jvm_reports::written_this_run(prepared, std::slice::from_ref(&user))?;
+    anyhow::ensure!(!written.is_empty(), "junit xml not written by this run");
+    Ok(user)
 }
 
 /// A user-supplied `--junit-xml`/`--junitxml` path (`=` or two-token form).
@@ -215,6 +231,13 @@ pub fn parse_junit(xml: &str) -> Result<TestReport> {
 }
 
 pub fn parse_junit_named(xml: &str, runner: &'static str) -> Result<TestReport> {
+    parse_junit_with(xml, runner, "")
+}
+
+/// `stdout` is pytest's terminal report: the only record of which
+/// parameters each failed subtest had.
+fn parse_junit_with(xml: &str, runner: &'static str, stdout: &str) -> Result<TestReport> {
+    let stdout = crate::ladder::strip_ansi(stdout);
     let doc = roxmltree::Document::parse(xml).context("invalid junit xml")?;
     // pytest's junit-xml writes a 0-based `line`; every other producer
     // (phpunit, gradle, swift) follows the spec's 1-based convention.
@@ -228,14 +251,20 @@ pub fn parse_junit_named(xml: &str, runner: &'static str) -> Result<TestReport> 
     }
     let (mut total, mut passed, mut failed, mut skipped) = (0u64, 0u64, 0u64, 0u64);
     let mut failures = Vec::new();
+    let mut labels_by_case = if runner == "pytest" {
+        subtest_labels(&stdout, &doc)
+    } else {
+        HashMap::new()
+    };
+    let mut seen = HashSet::new();
     for case in doc.descendants().filter(|n| n.has_tag_name("testcase")) {
         // `pytest.exit()` mid-run leaves a bare `<testcase time="0.000" />`
         // for the interrupted test: not a test that passed.
         let Some(name) = case.attribute("name") else {
             continue;
         };
-        total += 1;
         let file = case.attribute("file").unwrap_or("");
+        let first_of_test = seen.insert((file, case.attribute("classname"), name));
         let line = case
             .attribute("line")
             .and_then(|l| l.parse::<i64>().ok())
@@ -245,50 +274,69 @@ pub fn parse_junit_named(xml: &str, runner: &'static str) -> Result<TestReport> 
         } else {
             format!("{file}::{name}")
         };
-        let fail_node = case
+        let mut fail_nodes: Vec<_> = case
             .children()
-            .find(|c| c.has_tag_name("failure") || c.has_tag_name("error"));
-        if let Some(fail) = fail_node {
-            failed += 1;
-            let mut msg = fail
-                .attribute("message")
-                .unwrap_or("")
-                .lines()
-                .next()
-                .unwrap_or("")
-                .to_string();
-            let mut trace = super::report::trim_trace(fail.text().unwrap_or(""));
-            // "collection failure" hides the real error (ImportError etc.);
-            // promote pytest's `E ...` exception line to msg — for a
-            // SyntaxError that is `E   SyntaxError: …`, not the `E   File
-            // "…", line 2` lines before it.
-            if msg.is_empty() || msg == "collection failure" {
-                let e_lines = || trace.iter().filter(|l| l.starts_with("E "));
-                let is_exc = |l: &&String| is_exception_line(l[1..].trim_start());
-                if let Some(e) = e_lines().find(is_exc).or_else(|| e_lines().next()) {
-                    msg = e[1..].trim_start().to_string();
-                }
-            }
-            // Producers without a `message` attribute (phpunit, some JVM
-            // runners) put the message in the element text, often after a
-            // `Class::method` header line: use the first line that is not it.
-            if msg.is_empty() {
-                let header_suffix = format!("::{name}");
-                if let Some(first) = trace.iter().find(|l| !l.ends_with(&header_suffix)) {
-                    msg = first.clone();
-                }
-            }
+            .filter(|c| c.has_tag_name("failure") || c.has_tag_name("error"))
+            .collect();
+        // pytest writes one element per failed subtest into the testcase,
+        // then a `contains N failed subtests` total; each is its own row.
+        // Other producers' testcases stay one row each.
+        let mut failed_subtests = None;
+        if runner != "pytest" {
+            fail_nodes.truncate(1);
+        } else if fail_nodes.len() > 1 {
+            fail_nodes.retain(|n| {
+                let total = subtest_total(n.attribute("message").unwrap_or(""));
+                failed_subtests = failed_subtests.or(total);
+                total.is_none()
+            });
+        }
+        // `total` counts tests, as pytest does: a subtest is a row, not a
+        // test, and a failed test's teardown error arrives as a second
+        // testcase. So `passed + failed + skipped` can exceed `total`, while
+        // `failed` stays equal to the rows shown.
+        if first_of_test || !(runner == "pytest" && is_teardown_error(&fail_nodes)) {
+            total += 1;
+        }
+        if !fail_nodes.is_empty() {
+            failed += fail_nodes.len() as u64;
             let loc = match line {
                 Some(l) if !file.is_empty() => format!("{file}:{l}"),
                 _ => file.to_string(),
             };
-            trace.extend(captured_output(case));
-            failures.push(Failure {
-                id,
-                loc,
-                msg,
-                trace,
-            });
+            let mut labels = labels_by_case.remove(&case.id()).unwrap_or_default();
+            // Subtests report before their test, so labels go to the first
+            // `<failure>` elements. More labels than those, or fewer than the
+            // failed subtests (a summary line that did not parse): pairing by
+            // position would name the wrong rows. With no total, the test
+            // itself failed too and takes one element.
+            let failure_count = fail_nodes
+                .iter()
+                .filter(|n| n.has_tag_name("failure"))
+                .count();
+            let subtests = failed_subtests.unwrap_or(failure_count.saturating_sub(1));
+            if labels.len() > failure_count || labels.len() < subtests {
+                labels.clear();
+            }
+            let mut labels = labels.into_iter();
+            let mut output = captured_output(case);
+            for node in fail_nodes {
+                let label = node
+                    .has_tag_name("failure")
+                    .then(|| labels.next())
+                    .flatten();
+                let (msg, mut trace) = failure_text(node, name);
+                trace.append(&mut output);
+                failures.push(Failure {
+                    id: match label {
+                        Some(label) => format!("{id} {label}"),
+                        None => id.clone(),
+                    },
+                    loc: loc.clone(),
+                    msg,
+                    trace,
+                });
+            }
         } else if case.children().any(|c| c.has_tag_name("skipped")) {
             skipped += 1;
         } else {
@@ -307,6 +355,215 @@ pub fn parse_junit_named(xml: &str, runner: &'static str) -> Result<TestReport> 
         duration_s,
         failures,
     })
+}
+
+/// Message and trimmed traceback of one `<failure>`/`<error>` element.
+fn failure_text(fail: roxmltree::Node, name: &str) -> (String, Vec<String>) {
+    let mut msg = fail
+        .attribute("message")
+        .unwrap_or("")
+        .lines()
+        .next()
+        .unwrap_or("")
+        .to_string();
+    let trace = super::report::trim_trace(fail.text().unwrap_or(""));
+    // "collection failure" hides the real error (ImportError etc.);
+    // promote pytest's `E ...` exception line to msg — for a
+    // SyntaxError that is `E   SyntaxError: …`, not the `E   File
+    // "…", line 2` lines before it.
+    if msg.is_empty() || msg == "collection failure" {
+        let e_lines = || trace.iter().filter(|l| l.starts_with("E "));
+        let is_exc = |l: &&String| is_exception_line(l[1..].trim_start());
+        if let Some(e) = e_lines().find(is_exc).or_else(|| e_lines().next()) {
+            msg = e[1..].trim_start().to_string();
+        }
+    }
+    // Producers without a `message` attribute (phpunit, some JVM
+    // runners) put the message in the element text, often after a
+    // `Class::method` header line: use the first line that is not it.
+    if msg.is_empty() {
+        let header_suffix = format!("::{name}");
+        if let Some(first) = trace.iter().find(|l| !l.ends_with(&header_suffix)) {
+            msg = first.clone();
+        }
+    }
+    (msg, trace)
+}
+
+/// The N of pytest's `contains N failed subtests` element.
+fn subtest_total(message: &str) -> Option<usize> {
+    static TOTAL: OnceLock<Regex> = OnceLock::new();
+    TOTAL
+        .get_or_init(|| Regex::new(r"^contains (\d+) failed subtests?$").unwrap())
+        .captures(message)?[1]
+        .parse()
+        .ok()
+}
+
+/// A testcase's classes (`TestA.TestB`, empty for a module-level test).
+fn test_classes<'a>(case: roxmltree::Node<'a, '_>) -> &'a str {
+    let file = case.attribute("file").unwrap_or("");
+    let module = file.trim_end_matches(".py").replace('/', ".");
+    case.attribute("classname")
+        .and_then(|c| c.strip_prefix(&module))
+        .map_or("", |c| c.trim_start_matches('.'))
+}
+
+fn is_teardown_error(fail_nodes: &[roxmltree::Node]) -> bool {
+    !fail_nodes.is_empty()
+        && fail_nodes.iter().all(|n| {
+            n.has_tag_name("error")
+                && n.attribute("message")
+                    .is_some_and(|m| m.starts_with("failed on teardown"))
+        })
+}
+
+/// Testcases with a `<failure>`, keyed by the dotted ids pytest's terminal
+/// report can name them by. Built once: a run can have thousands of both.
+#[derive(Default)]
+struct FailedCases {
+    /// `classname.name`.
+    by_id: HashMap<String, Vec<roxmltree::NodeId>>,
+    /// A `classname.name` missing leading parts → the one full id ending so,
+    /// `None` when several do.
+    by_tail: HashMap<String, Option<String>>,
+    /// `Class.name`, as a section header prints it.
+    by_domain: HashMap<String, Vec<roxmltree::NodeId>>,
+}
+
+impl FailedCases {
+    fn index(doc: &roxmltree::Document) -> Self {
+        let mut cases = Self::default();
+        let failed = doc.descendants().filter(|n| {
+            n.has_tag_name("testcase") && n.children().any(|c| c.has_tag_name("failure"))
+        });
+        for case in failed {
+            let (Some(classname), Some(name)) =
+                (case.attribute("classname"), case.attribute("name"))
+            else {
+                continue;
+            };
+            let id = format!("{classname}.{name}");
+            let tails: Vec<String> = classname
+                .match_indices('.')
+                .map(|(i, _)| format!("{}.{name}", &classname[i + 1..]))
+                .collect();
+            for tail in &tails {
+                cases
+                    .by_tail
+                    .entry(tail.clone())
+                    .and_modify(|full| {
+                        if full.as_deref() != Some(id.as_str()) {
+                            *full = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(id.clone()));
+            }
+            // With a `file` the module is known, so the classes are exact.
+            // Without one (xunit2) any tail of the classname may be them.
+            let domains = if case.attribute("file").is_some() {
+                let classes = test_classes(case);
+                if classes.is_empty() {
+                    vec![name.to_string()]
+                } else {
+                    vec![format!("{classes}.{name}")]
+                }
+            } else {
+                tails.into_iter().chain([name.to_string()]).collect()
+            };
+            for domain in domains {
+                cases.by_domain.entry(domain).or_default().push(case.id());
+            }
+            cases.by_id.entry(id).or_default().push(case.id());
+        }
+        cases
+    }
+
+    /// The testcases a `path::Class::name` node id stands for. The path is
+    /// relative to the working directory and the classname to pytest's
+    /// rootdir, so either may have more leading parts than the other.
+    fn find(&self, path: &str, node: &str) -> Option<&[roxmltree::NodeId]> {
+        let mut path = path;
+        while let Some(rest) = path.strip_prefix("../").or_else(|| path.strip_prefix("./")) {
+            path = rest;
+        }
+        let module = path.strip_suffix(".py")?.replace('/', ".");
+        // Parameters are copied as they are: they may hold `::` themselves.
+        let (names, params) = node.split_at(node.find('[').unwrap_or(node.len()));
+        let id = format!("{module}.{}{params}", names.replace("::", "."));
+        let found = self.by_id.get(&id).or_else(|| {
+            let full = self.by_tail.get(&id)?.as_ref()?;
+            self.by_id.get(full)
+        });
+        found
+            .or_else(|| {
+                id[..module.len()]
+                    .match_indices('.')
+                    .find_map(|(i, _)| self.by_id.get(&id[i + 1..]))
+            })
+            .map(Vec::as_slice)
+    }
+
+    /// Splits `[msg] (k=v) path::Class::name - error` into its label and the
+    /// testcases it names. Labels hold spaces, `::` and ` - ` too.
+    fn summary_line<'l>(&self, line: &'l str) -> Option<(&'l str, &[roxmltree::NodeId])> {
+        line.match_indices("::").find_map(|(i, _)| {
+            let start = line[..i].rfind(' ')?;
+            let path = &line[start + 1..i];
+            let rest = &line[i + 2..];
+            rest.match_indices(" - ")
+                .map(|(end, _)| end)
+                .chain([rest.len()])
+                .find_map(|end| self.find(path, &rest[..end]))
+                .map(|cases| (line[..start].trim(), cases))
+        })
+    }
+}
+
+/// The `[msg] (k=v)` of each testcase's failed subtests, in run order: from
+/// the `SUBFAILED… path::test` summary lines, or, when the run printed none
+/// (`-rs`), from the `___ test [msg] (k=v) ___` section headers.
+fn subtest_labels(
+    stdout: &str,
+    doc: &roxmltree::Document,
+) -> HashMap<roxmltree::NodeId, Vec<String>> {
+    let cases = FailedCases::index(doc);
+    let mut labels: HashMap<roxmltree::NodeId, Vec<String>> = HashMap::new();
+    let mut has_summary = false;
+    for line in stdout.lines() {
+        let Some(line) = line.trim_end().strip_prefix("SUBFAILED") else {
+            continue;
+        };
+        has_summary = true;
+        // A line naming several testcases labels none: it is only one of them.
+        if let Some((label, [id])) = cases.summary_line(line) {
+            labels.entry(*id).or_default().push(label.to_string());
+        }
+    }
+    if has_summary {
+        return labels;
+    }
+    for line in stdout.lines() {
+        let Some(title) = line.trim_end().strip_prefix('_') else {
+            continue;
+        };
+        let title = title.trim_matches('_').trim();
+        // Headers name no file: use one only when one testcase answers to it.
+        let named = title.match_indices(' ').find_map(|(i, _)| {
+            let label = &title[i + 1..];
+            if !label.starts_with(['[', '(']) {
+                return None;
+            }
+            match cases.by_domain.get(&title[..i])?.as_slice() {
+                [id] => Some((*id, label)),
+                _ => None,
+            }
+        });
+        if let Some((id, label)) = named {
+            labels.entry(id).or_default().push(label.to_string());
+        }
+    }
+    labels
 }
 
 /// `SyntaxError: …`, `ModuleNotFoundError: …`, `pkg.CustomException: …`.
@@ -373,8 +630,9 @@ mod tests {
         ] {
             let p = Pytest.prepare(a.clone());
             assert_eq!(p.argv, a, "nothing injected");
-            assert!(p.artifact.is_none());
-            assert_eq!(user_junit_path(&p.argv), Some(PathBuf::from("out/r.xml")));
+            let user = PathBuf::from("out/r.xml");
+            assert_ne!(p.artifact_path(), Some(user.clone()), "not ours to delete");
+            assert_eq!(user_junit_path(&p.argv), Some(user));
         }
         assert_eq!(user_junit_path(&argv(&["pytest", "-q"])), None);
     }
@@ -383,18 +641,12 @@ mod tests {
     fn parse_reads_the_user_junit_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.xml");
-        std::fs::copy(
-            format!(
-                "{}/tests/fixtures/pytest/mixed.xml",
-                env!("CARGO_MANIFEST_DIR")
-            ),
-            &path,
-        )
-        .unwrap();
         let prepared = Pytest.prepare(vec![
             "pytest".into(),
             format!("--junitxml={}", path.display()),
         ]);
+        // The run writes the file.
+        std::fs::write(&path, fixture_text("mixed.xml")).unwrap();
         let out = Pytest.parse(&captured("", false), &prepared).unwrap();
         match out.report {
             crate::adapters::AdapterReport::Tests(r) => assert_eq!(r.failed, 1),
@@ -494,6 +746,150 @@ mod tests {
             t.iter().any(|l| l.contains("+20 captured lines omitted")),
             "{t:?}"
         );
+    }
+
+    /// Real pytest 9: built-in `subtests` (one also with a failure of the
+    /// parent test), `unittest` subTests and a teardown error.
+    fn subtests_run(stdout: &str) -> crate::adapters::report::TestReport {
+        subtests_run_of("subtests.xml", stdout)
+    }
+
+    fn subtests_run_of(fixture: &str, stdout: &str) -> crate::adapters::report::TestReport {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("r.xml");
+        let prepared = Pytest.prepare(vec![
+            "pytest".into(),
+            format!("--junitxml={}", path.display()),
+        ]);
+        std::fs::write(&path, fixture_text(fixture)).unwrap();
+        match Pytest
+            .parse(&captured(stdout, false), &prepared)
+            .unwrap()
+            .report
+        {
+            crate::adapters::AdapterReport::Tests(r) => r,
+            _ => panic!("expected a test report"),
+        }
+    }
+
+    fn rows(r: &crate::adapters::report::TestReport) -> Vec<(&str, &str)> {
+        r.failures
+            .iter()
+            .map(|f| (f.id.as_str(), f.msg.as_str()))
+            .collect()
+    }
+
+    const SUBTEST_ROWS: &[(&str, &str)] = &[
+        (
+            "test_s.py::test_regions [regional check] (region='r1')",
+            "AssertionError: odd 1",
+        ),
+        (
+            "test_s.py::test_regions [regional check] (region='r3')",
+            "AssertionError: odd 3",
+        ),
+        (
+            "test_s.py::test_regions [regional check] (region='r5')",
+            "AssertionError: odd 5",
+        ),
+        (
+            "test_s.py::test_zones (zone='a - b')",
+            "AssertionError: zone down",
+        ),
+        ("test_s.py::test_zones", "RuntimeError: parent broke too"),
+        ("test_s.py::test_sub (n=1)", "AssertionError: 1 != 0"),
+        ("test_s.py::test_sub (n=2)", "AssertionError: 2 != 0"),
+        ("test_s.py::test_teardown", "AssertionError: body failed"),
+        (
+            "test_s.py::test_teardown",
+            "failed on teardown with \"OSError: teardown failed\"",
+        ),
+    ];
+
+    #[test]
+    fn every_failing_subtest_is_a_row_with_its_parameters() {
+        let r = subtests_run(&fixture_text("subtests.stdout.txt"));
+        assert_eq!(rows(&r), SUBTEST_ROWS);
+        assert_eq!(r.failed as usize, r.failures.len());
+        // `total` counts tests (5), not rows: with subtests and a teardown
+        // error, passed + failed + skipped is larger.
+        assert_eq!((r.total, r.passed, r.failed), (5, 1, 9));
+        // The testcase's captured output is attached once.
+        let out = crate::adapters::report::render(&r, 20);
+        assert_eq!(out.matches("[stdout] uu").count(), 1, "got:\n{out}");
+    }
+
+    #[test]
+    fn subtest_parameters_come_from_section_headers_without_a_summary() {
+        // `-rs` and friends drop the `SUBFAILED …` summary lines.
+        let stdout: String = fixture_text("subtests.stdout.txt")
+            .lines()
+            .filter(|l| !l.starts_with("SUBFAILED"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert_eq!(rows(&subtests_run(&stdout)), SUBTEST_ROWS);
+    }
+
+    /// A user's `--junitxml` keeps pytest's default xunit2 family, whose
+    /// testcases name no file.
+    #[test]
+    fn subtest_parameters_are_found_without_a_file_attribute() {
+        let stdout = fixture_text("subtests.stdout.txt");
+        let labelled: Vec<String> = subtests_run_of("subtests-xunit2.xml", &stdout)
+            .failures
+            .iter()
+            .map(|f| f.id.clone())
+            .collect();
+        assert_eq!(
+            labelled[0],
+            "test_s.test_regions [regional check] (region='r1')"
+        );
+        assert_eq!(labelled[3], "test_s.TestZones.test_zones (zone='a - b')");
+        assert_eq!(labelled[6], "test_s.Legacy.test_sub (n=2)");
+        let headers_only: String = stdout
+            .lines()
+            .filter(|l| !l.starts_with("SUBFAILED"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let r = subtests_run_of("subtests-xunit2.xml", &headers_only);
+        assert_eq!(
+            r.failures.iter().map(|f| f.id.clone()).collect::<Vec<_>>(),
+            labelled
+        );
+    }
+
+    #[test]
+    fn a_label_naming_two_testcases_goes_to_neither() {
+        let case = r#"<testcase classname="t" name="test_x" file="t.py"><failure message="boom">E boom</failure></testcase>"#;
+        let xml = format!("<testsuite>{case}{case}</testsuite>");
+        let r = parse_junit_with(&xml, "pytest", "SUBFAILED(i=1) t.py::test_x - boom\n").unwrap();
+        let ids: Vec<&str> = r.failures.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["t.py::test_x", "t.py::test_x"]);
+    }
+
+    /// A subtest message with a newline splits its summary line, so only the
+    /// later label parses: it must not slide onto the first row.
+    #[test]
+    fn fewer_labels_than_failed_subtests_label_none() {
+        let xml = r#"<testsuite><testcase classname="t" name="test_x" file="t.py"><failure message="AssertionError: SB_NL">E one</failure><failure message="AssertionError: SB_PATH">E two</failure><failure message="contains 2 failed subtests">E total</failure></testcase></testsuite>"#;
+        let stdout = "SUBFAILED[nl\nmsg] t.py::test_x - AssertionError: SB_NL\nSUBFAILED(path='a/b.py') t.py::test_x - AssertionError: SB_PATH\n";
+        let r = parse_junit_with(xml, "pytest", stdout).unwrap();
+        let ids: Vec<&str> = r.failures.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["t.py::test_x", "t.py::test_x"]);
+    }
+
+    #[test]
+    fn subtest_rows_stay_without_labels_when_stdout_has_none() {
+        let r = parse_fixture("subtests.xml");
+        assert_eq!(r.failures.len(), 9);
+        assert_eq!(r.failures[1].id, "test_s.py::test_regions");
+        assert_eq!(r.failures[1].msg, "AssertionError: odd 3");
+    }
+
+    #[test]
+    fn other_runners_keep_one_row_per_testcase() {
+        let r = parse_junit_named(&fixture_text("subtests.xml"), "junit").unwrap();
+        assert_eq!((r.total, r.failed, r.failures.len()), (6, 5, 5));
     }
 
     #[test]

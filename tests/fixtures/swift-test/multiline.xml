@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<testsuites>
+<testsuite name="TestResults" errors="0" tests="4" failures="2" time="7.099891373">
+<testcase classname="LibTests.Z" name="testSkipped" time="0.196685666">
+</testcase>
+<testcase classname="LibTests.Z" name="testPasses" time="0.203838875">
+</testcase>
+<testcase classname="LibTests.Z" name="testBlankFail" time="3.349691291">
+<failure message="failure"></failure>
+</testcase>
+<testcase classname="LibTests.Z" name="testBlankThrow" time="3.349675541">
+<failure message="failure"></failure>
+</testcase>
+</testsuite>
+</testsuites>

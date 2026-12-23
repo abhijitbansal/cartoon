@@ -1,0 +1,57 @@
+[1/2] Testing LibTests.Y/testThrow
+[2/2] Testing LibTests.Y/testMultiline
+Test Suite 'Selected tests' started at 2026-12-22 19:10:51.394.
+Test Suite 'LibTests.xctest' started at 2026-12-22 19:10:51.395.
+Test Suite 'Y' started at 2026-12-22 19:10:51.395.
+Test Case '-[LibTests.Y testThrow]' started.
+/Users/dev/Demo/Tests/LibTests/More.swift:23: error: -[LibTests.Y testThrow] : failed: caught error: "Boom()"
+Test Case '-[LibTests.Y testThrow]' failed (2.126 seconds).
+Test Suite 'Y' failed at 2026-12-22 19:10:53.521.
+	 Executed 1 test, with 1 failure (1 unexpected) in 2.126 (2.126) seconds
+Test Suite 'LibTests.xctest' failed at 2026-12-22 19:10:53.522.
+	 Executed 1 test, with 1 failure (1 unexpected) in 2.126 (2.126) seconds
+Test Suite 'Selected tests' failed at 2026-12-22 19:10:53.522.
+	 Executed 1 test, with 1 failure (1 unexpected) in 2.126 (2.127) seconds
+
+Test Suite 'Selected tests' started at 2026-12-22 19:10:51.386.
+Test Suite 'LibTests.xctest' started at 2026-12-22 19:10:51.387.
+Test Suite 'Y' started at 2026-12-22 19:10:51.387.
+Test Case '-[LibTests.Y testMultiline]' started.
+/Users/dev/Demo/Tests/LibTests/More.swift:19: error: -[LibTests.Y testMultiline] : failed - line one
+line two
+Test Case '-[LibTests.Y testMultiline]' failed (2.172 seconds).
+Test Suite 'Y' failed at 2026-12-22 19:10:53.559.
+	 Executed 1 test, with 1 failure (0 unexpected) in 2.172 (2.172) seconds
+Test Suite 'LibTests.xctest' failed at 2026-12-22 19:10:53.559.
+	 Executed 1 test, with 1 failure (0 unexpected) in 2.172 (2.172) seconds
+Test Suite 'Selected tests' failed at 2026-12-22 19:10:53.559.
+	 Executed 1 test, with 1 failure (0 unexpected) in 2.172 (2.174) seconds
+
+◇ Test run started.
+↳ Testing Library Version: 2503
+↳ Target Platform: arm64e-apple-macos14.0
+◇ Test many(_:) started.
+◇ Test "first shown" started.
+◇ Test "second shown" started.
+◇ Test case passing 1 argument i → 1 to many(_:) started.
+◇ Test case passing 1 argument i → 2 to many(_:) started.
+◇ Test case passing 1 argument i → 3 to many(_:) started.
+✘ Test many(_:) recorded an issue with 1 argument i → 3 at More.swift:6:5: Expectation failed: i == 1
+↳ i == 1 → false
+↳   i → 3
+✘ Test "second shown" recorded an issue at More.swift:14:5: Expectation failed: Bool(false)
+↳ Bool(false) → false
+↳   false → ()
+✘ Test many(_:) recorded an issue with 1 argument i → 2 at More.swift:6:5: Expectation failed: i == 1
+↳ i == 1 → false
+↳   i → 2
+✘ Test "first shown" recorded an issue at More.swift:10:5: Expectation failed: Bool(false)
+↳ Bool(false) → false
+↳   false → ()
+✘ Test "first shown" failed after 0.001 seconds with 1 issue.
+✘ Test "second shown" failed after 0.001 seconds with 1 issue.
+✘ Test many(_:) with 3 test cases failed after 0.001 seconds with 2 issues.
+✘ Test run with 3 tests in 0 suites failed after 0.001 seconds with 4 issues.
+Note: Some test targets reported failures:
+  - LibTests (XCTest)
+  - LibTests (Swift Testing)

@@ -4,6 +4,15 @@
 //! process to what it emits, so the output is never larger than the agent
 //! asked for. The raw log keeps every line.
 
+/// The largest char boundary in `text` at or below `at`: slicing at a fixed
+/// byte offset panics inside a multi-byte character.
+pub fn floor_char_boundary(text: &str, at: usize) -> usize {
+    (0..=at.min(text.len()))
+        .rev()
+        .find(|&i| text.is_char_boundary(i))
+        .unwrap_or(0)
+}
+
 /// `Head(n)`: the first `n` lines; `Tail(n)`: the last `n` lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineCut {

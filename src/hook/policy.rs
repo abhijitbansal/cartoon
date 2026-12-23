@@ -1,7 +1,7 @@
 //! Per-tool argument policy for the hook: which arguments may ride along
 //! on an auto-approved rewrite. Every check here fails closed: a hit means
 //! no rewrite, and the command goes through the normal permission prompt.
-use super::{basename, env_assignment_name, RUNNERS};
+use super::{env_assignment_name, is_python, RUNNERS};
 
 /// How one tool spells the options that load code, config or a toolchain
 /// from a path (or set properties that can), so `tool_args_ok` catches every
@@ -66,6 +66,11 @@ const JS_LONG: &[&str] = &[
     "scriptshell",
     "nodeoptions",
 ];
+/// Tools that expand `@file` into arguments, and the package managers whose
+/// test script may run one.
+const ARG_FILE_TOOLS: &[&str] = &[
+    "pytest", "mypy", "ruff", "tsc", "npm", "pnpm", "yarn", "bun",
+];
 const JS_LONG_CONTAINS: &[&str] = &[
     "config",
     "setup",
@@ -97,6 +102,10 @@ const JS_LONG_CONTAINS: &[&str] = &[
     "prettier",
     "haste",
     "pool",
+    // node flags for the workers (can carry inline code), and the
+    // typecheck executable.
+    "execargv",
+    "checker",
 ];
 
 fn js_builtin_reporter(v: &str) -> bool {
@@ -195,6 +204,30 @@ const ARG_POLICIES: &[ArgPolicy] = &[
         ..ArgPolicy::NONE
     },
     ArgPolicy {
+        // npm expands a shortened option name (`--script-sh`), so a prefix of
+        // any of these counts. The last four are mypy's, for a test script
+        // that runs it.
+        tools: &["npm", "pnpm", "yarn", "bun"],
+        long: &[
+            "scriptshell",
+            "shell",
+            "userconfig",
+            "globalconfig",
+            "config",
+            "prefix",
+            "nodeoptions",
+            "registry",
+            "call",
+            "workspace",
+            "pythonexecutable",
+            "installtypes",
+            "customtypesheddir",
+            "shadowfile",
+        ],
+        abbrev: true,
+        ..ArgPolicy::NONE
+    },
+    ArgPolicy {
         tools: &["eslint"],
         long: &[
             "config",
@@ -222,7 +255,8 @@ const ARG_POLICIES: &[ArgPolicy] = &[
     },
     ArgPolicy {
         // pytest disables argparse abbreviations (`--confcut` is an error).
-        tools: &["pytest"],
+        // The package managers' test script may be pytest.
+        tools: &["pytest", "npm", "pnpm", "yarn", "bun"],
         long: &[
             "confcutdir",
             "rootdir",
@@ -234,6 +268,8 @@ const ARG_POLICIES: &[ArgPolicy] = &[
             "covconfig",
             "tx",
             "rsyncdir",
+            // Uploads the test output to a public paste service.
+            "pastebin",
         ],
         short: &["p", "c", "o"],
         bundled: true,
@@ -520,11 +556,9 @@ const MAKE_NUMERIC_FLAGS: &[&str] = &["-j", "--jobs", "-l", "--load-average", "-
 /// arguments against `tool_args_ok`.
 pub(super) fn args_ok(base: &str, rest: &[&str]) -> bool {
     if RUNNERS.contains(&base) {
-        return rest
-            .split_first()
-            .is_some_and(|(t, r)| tool_args_ok(basename(t), r));
+        return rest.split_first().is_some_and(|(t, r)| tool_args_ok(t, r));
     }
-    let module = if base.starts_with("python") {
+    let module = if is_python(base) {
         rest.get(1..) // past `-m`
     } else if base == "-m" || base == "--module" {
         Some(rest)
@@ -548,6 +582,7 @@ pub(super) fn tool_args_ok(tool: &str, args: &[&str]) -> bool {
             !args.iter().any(|a| a.starts_with('+'))
                 && (args.first() != Some(&"nextest")
                     || matches!(args.get(1), Some(&"run" | &"r" | &"list")))
+                && (args.first() != Some(&"clippy") || clippy_rustc_args_ok(args))
         }
         // `make CC=/tmp/x` / `SHELL=` / `MAKE=` override the Makefile.
         "make" => !args.iter().any(|a| env_assignment_name(a).is_some()),
@@ -567,13 +602,50 @@ pub(super) fn tool_args_ok(tool: &str, args: &[&str]) -> bool {
         "xcodebuild" => xcodebuild_args_ok(args),
         _ => true,
     };
+    // No exception for `--filter @scope/pkg`: npm hands an option it does not
+    // know, and the word after it, to the test script.
+    let has_arg_file = ARG_FILE_TOOLS.contains(&tool) && args.iter().any(|a| a.starts_with('@'));
     special
+        && !has_arg_file
         && targets_ok(tool, args)
         && !watch_mode(tool, args)
         && ARG_POLICIES
             .iter()
             .filter(|p| p.tools.contains(&tool))
             .all(|p| p.allows(args))
+}
+
+/// `cargo clippy -- <args>` hands `<args>` to rustc, whose flags choose the
+/// linker, load libraries and read `@file`. Only lint levels are let through.
+fn clippy_rustc_args_ok(args: &[&str]) -> bool {
+    const LEVELS: &[&str] = &["--deny", "--warn", "--allow", "--forbid"];
+    const SHORT_LEVELS: &[&str] = &["-D", "-W", "-A", "-F"];
+    let is_lint = |l: &str| {
+        !l.is_empty()
+            && !l.starts_with('-')
+            && l.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
+    };
+    let Some(at) = args.iter().position(|a| *a == "--") else {
+        return true;
+    };
+    let mut rest = args[at + 1..].iter();
+    while let Some(a) = rest.next() {
+        let ok = if LEVELS.contains(a) || SHORT_LEVELS.contains(a) {
+            rest.next().is_some_and(|l| is_lint(l))
+        } else if let Some((level, lint)) = a.split_once('=') {
+            LEVELS.contains(&level) && is_lint(lint)
+        } else {
+            *a == "--no-deps"
+                || SHORT_LEVELS
+                    .iter()
+                    .any(|s| a.strip_prefix(s).is_some_and(is_lint))
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 /// Every gradle task, mvn phase or make target in `args` passes

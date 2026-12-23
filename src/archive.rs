@@ -139,7 +139,16 @@ pub fn list() -> Vec<RunMeta> {
     }
 }
 
-pub fn load(id: &str) -> Result<(RunMeta, String, String)> {
+/// An archived run's text. A log that could not be read is empty here and
+/// named in `unreadable`: callers must not present it as an empty log.
+pub struct LoadedRun {
+    pub meta: RunMeta,
+    pub stdout: String,
+    pub stderr: String,
+    pub unreadable: Vec<String>,
+}
+
+pub fn load(id: &str) -> Result<LoadedRun> {
     let root = crate::paths::runs_dir().context("no state directory")?;
     load_at(&root, id)
 }
@@ -230,13 +239,15 @@ pub fn list_at(root: &Path) -> Vec<RunMeta> {
     let Ok(entries) = std::fs::read_dir(root) else {
         return Vec::new();
     };
-    let mut metas: Vec<RunMeta> = entries
+    let mut metas: Vec<(RunMeta, Option<std::time::SystemTime>)> = entries
         .filter_map(|e| e.ok())
         .filter(|e| e.path().is_dir())
         .filter_map(|e| {
-            let text = std::fs::read_to_string(e.path().join("meta.json")).ok()?;
+            let path = e.path().join("meta.json");
+            let text = std::fs::read_to_string(&path).ok()?;
+            let written = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
             match serde_json::from_str::<RunMeta>(&text) {
-                Ok(m) => Some(m),
+                Ok(m) => Some((m, written)),
                 Err(_) => {
                     eprintln!(
                         "cartoon: skipping corrupt archive entry {}",
@@ -247,11 +258,19 @@ pub fn list_at(root: &Path) -> Vec<RunMeta> {
             }
         })
         .collect();
-    metas.sort_by(|a, b| b.id.cmp(&a.id)); // newest first
-    metas
+    // Newest first. An id holds whole seconds plus a random salt, so runs of
+    // the same second are ordered by when they were written.
+    let second = |id: &str| id.rsplit_once('-').map_or(id, |(s, _)| s).to_string();
+    metas.sort_by(|(a, a_at), (b, b_at)| {
+        second(&b.id)
+            .cmp(&second(&a.id))
+            .then_with(|| b_at.cmp(a_at))
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    metas.into_iter().map(|(m, _)| m).collect()
 }
 
-pub fn load_at(root: &Path, id: &str) -> Result<(RunMeta, String, String)> {
+pub fn load_at(root: &Path, id: &str) -> Result<LoadedRun> {
     // Run ids are [0-9a-z-] only; reject anything path-like.
     if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
         anyhow::bail!("invalid run id {id:?} — try `cartoon logs` to list runs");
@@ -262,15 +281,24 @@ pub fn load_at(root: &Path, id: &str) -> Result<(RunMeta, String, String)> {
             .with_context(|| format!("no archived run {id} — try `cartoon logs`"))?,
     )
     .with_context(|| format!("corrupt meta for run {id}"))?;
-    let read_stream = |name: &str| -> String {
-        std::fs::read_to_string(dir.join(name)).unwrap_or_else(|_| {
-            eprintln!("cartoon: archived {name} missing for run {id}");
+    // The logs hold the child's original bytes, which need not be UTF-8:
+    // decode lossily.
+    let mut unreadable = Vec::new();
+    let mut read_stream = |name: &str| match std::fs::read(dir.join(name)) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => {
+            unreadable.push(format!("cannot read archived {name} for run {id}: {e}"));
             String::new()
-        })
+        }
     };
     let stdout = read_stream("stdout.log");
     let stderr = read_stream("stderr.log");
-    Ok((meta, stdout, stderr))
+    Ok(LoadedRun {
+        meta,
+        stdout,
+        stderr,
+        unreadable,
+    })
 }
 
 /// The structured report an adapter produced for a run, stored next to its
@@ -499,7 +527,12 @@ mod tests {
         let cap = captured("OUT bytes\n", "ERR bytes\n");
         let run = record_at(tmp.path(), &argv, "pytest", &cap, 1, &cfg()).unwrap();
 
-        let (meta, out, err) = load_at(tmp.path(), &run.id).unwrap();
+        let super::LoadedRun {
+            meta,
+            stdout: out,
+            stderr: err,
+            ..
+        } = load_at(tmp.path(), &run.id).unwrap();
         assert_eq!(meta.id, run.id);
         assert_eq!(meta.argv, argv);
         assert_eq!(meta.mode, "pytest");

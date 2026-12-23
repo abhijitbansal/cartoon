@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="TestResults" errors="0" tests="5" failures="5" skipped="0" time="0.001629875">
+    <testcase classname="LibTests" name="blankValues()" time="0.000473625" >
+      <failure message="Expectation failed: &quot;a\nb\n\nc&quot; == &quot;a\nb\n\nd&quot; (error)" />
+    </testcase>
+    <testcase classname="LibTests.B" name="q()" time="0.000478125" >
+      <failure message="Caught error: col1	col2 (error)" />
+    </testcase>
+    <testcase classname="LibTests.A" name="q()" time="0.000478709" >
+      <failure message="Caught error: col1	col2 (error)" />
+    </testcase>
+    <testcase classname="LibTests" name="blankThrow()" time="0.000444167" >
+      <failure message="Caught error: ERRLINE1&#10;&#10;ERRLINE3 (error)" />
+    </testcase>
+    <testcase classname="LibTests" name="blankRecord()" time="0.000222875" >
+      <failure message="Issue recorded (error): AM1&#10;AM2&#10;&#10;AM4" />
+    </testcase>
+  </testsuite>
+</testsuites>

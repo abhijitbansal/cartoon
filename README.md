@@ -38,6 +38,8 @@ raw_log: ~/.local/state/cartoon/runs/20261115-104713-736d
 A compile error during `xcodebuild test` or `swift test` comes back as a
 diagnostics table with `file:line:col` per error. The exit code is the one
 xcodebuild returned, and `raw_log` points at the complete output on disk.
+When a command fails, you get a report that shows a failure, or the output
+itself.
 
 ## Install
 
@@ -63,7 +65,7 @@ npm, `cargo binstall`, the shell installer and the plugin:
 | `xcodebuild ... \| tail -40` | only if in the last 40 lines | only if in the last 40 lines | no, returns `tail`'s status unless `set -o pipefail` | you type it |
 | [rtk](https://github.com/rtk-ai/rtk) | cargo/pytest/go/npm: yes; Xcode: not stated² | location for `cargo test`; others not stated² | yes³ | yes, hook rewrites |
 | [xcsift](https://github.com/ldomaradzki/xcsift) | test failures reported⁴ | yes⁴ | `--exit-on-failure` flag⁴ | no, you pipe `... 2>&1 \| xcsift`⁴ |
-| cartoon | yes (from the xcresult bundle, or xunit for `swift test`) | compile errors and XCTest failures yes; a Swift Testing failure carries its message, not a line | yes | yes, incl. `2>&1`, `\| tail -N`, `cd App &&` forms |
+| cartoon | yes (from the xcresult bundle, or xunit for `swift test`) | compile errors and XCTest failures yes; Swift Testing failures yes from `swift test`, message only from `xcodebuild` | yes | yes, incl. `2>&1`, `\| tail -N`, `cd App &&` forms |
 
 ¹ Observed on Claude Code 2.1.325, one measurement each way: a 20.5 KB output was shown whole, a 102.6 KB one was replaced by a ~2 KB head, so the threshold lies between 20 KB and 100 KB. Not a documented guarantee.
 ² The project's README does not claim it; absence is not a claim that it cannot.
@@ -85,7 +87,9 @@ Claude Code's permission prompt for that call, so it is deliberately narrow.
 - It auto-approves only read-mostly dev-loop commands: test runners, linters,
   typecheckers and builds. It refuses the deploy, publish, sign and watch
   forms it recognises, xcodebuild modes other than build, test and clean, and
-  modes that rewrite files (`--fix`, `-u`). A task or target name that avoids
+  modes that rewrite files (`--fix`, `-u`). `npx`, `uvx` and the like are
+  approved only for a short list of exact tool names, and flags known to
+  upload output or load code are refused. A task or target name that avoids
   every word it knows (a custom gradle task, a make target) can still slip
   through. Infra CLIs (docker, kubectl, terraform, gh, aws) are never wrapped.
 - It reads your Bash `ask` and `deny` rules from settings files (user,

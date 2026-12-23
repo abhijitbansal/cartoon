@@ -1,0 +1,83 @@
+
+running 3 tests
+test tests::bad ... FAILED
+test tests::sp - should panic ... FAILED
+test tests::sp_quiet - should panic ... FAILED
+
+failures:
+
+---- tests::bad stdout ----
+
+thread 'tests::bad' (358964470) panicked at src/lib.rs:5:9:
+LIBBAD
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::sp stdout ----
+
+thread 'tests::sp' (358964471) panicked at src/lib.rs:11:9:
+SPWRONG
+note: panic did not contain expected string
+      panic message: "SPWRONG"
+ expected substring: "never"
+---- tests::sp_quiet stdout ----
+note: test did not panic as expected at src/lib.rs:16:8
+
+failures:
+    tests::bad
+    tests::sp
+    tests::sp_quiet
+
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 1 test
+test bad ... FAILED
+
+failures:
+
+---- bad stdout ----
+
+thread 'bad' (358964485) panicked at tests/alpha.rs:3:5:
+ALPHABAD
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    bad
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 2 tests
+test bad ... FAILED
+test zz_abort ... running 1 test
+test custom_case ... FAILED
+
+failures:
+    custom_case
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 1 test
+test zed ... FAILED
+
+failures:
+
+---- zed stdout ----
+
+thread 'zed' (358964520) panicked at tests/zfail.rs:3:5:
+ZEDFAIL
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    zed
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+

@@ -1,0 +1,91 @@
+Test Suite 'All tests' started at 2026-12-22 19:11:00.702.
+Test Suite 'LibTests.xctest' started at 2026-12-22 19:11:00.703.
+Test Suite 'X' started at 2026-12-22 19:11:00.703.
+Test Case '-[LibTests.X testAbort]' started.
+Test Case '-[LibTests.X testAbort]' passed (0.001 seconds).
+Test Case '-[LibTests.X testCrash]' started.
+Swift/ContiguousArrayBuffer.swift:695: Fatal error: Index out of range
+◇ Test run started.
+↳ Testing Library Version: 2503
+↳ Target Platform: arm64e-apple-macos14.0
+◇ Test many(_:) started.
+◇ Test case passing 1 argument i → 1 to many(_:) started.
+◇ Test case passing 1 argument i → 2 to many(_:) started.
+✘ Test many(_:) recorded an issue with 1 argument i → 2 at More.swift:6:5: Expectation failed: i == 1
+↳ i == 1 → false
+↳   i → 2
+◇ Test case passing 1 argument i → 3 to many(_:) started.
+✘ Test many(_:) recorded an issue with 1 argument i → 3 at More.swift:6:5: Expectation failed: i == 1
+↳ i == 1 → false
+↳   i → 3
+✘ Test many(_:) with 3 test cases failed after 0.001 seconds with 2 issues.
+◇ Test "first shown" started.
+✘ Test "first shown" recorded an issue at More.swift:10:5: Expectation failed: Bool(false)
+↳ Bool(false) → false
+↳   false → ()
+✘ Test "first shown" failed after 0.001 seconds with 1 issue.
+◇ Test "second shown" started.
+✘ Test "second shown" recorded an issue at More.swift:14:5: Expectation failed: Bool(false)
+↳ Bool(false) → false
+↳   false → ()
+✘ Test "second shown" failed after 0.001 seconds with 1 issue.
+◇ Test st() started.
+✘ Test st() recorded an issue at T.swift:9:17: Issue recorded
+↳ issue one
+✘ Test st() recorded an issue at T.swift:10:5: Expectation failed: add(2, 1) == 9
+↳ add(2, 1) == 9 → false
+↳   add(2, 1) → 3
+✘ Test st() failed after 0.001 seconds with 2 issues.
+◇ Test par(_:) started.
+◇ Test case passing 1 argument i → 1 to par(_:) started.
+◇ Test case passing 1 argument i → 2 to par(_:) started.
+✘ Test par(_:) recorded an issue with 1 argument i → 2 at T.swift:14:5: Expectation failed: i == 1
+↳ i == 1 → false
+↳   i → 2
+✘ Test par(_:) with 2 test cases failed after 0.001 seconds with 1 issue.
+◇ Test two(n:s:) started.
+◇ Test case passing 2 arguments n → 1, s → "a b" to two(n:s:) started.
+◇ Test case passing 2 arguments n → 2, s → "c, d" to two(n:s:) started.
+✘ Test two(n:s:) recorded an issue with 2 arguments n → 2, s → "c, d" at T.swift:18:5: Expectation failed: n == 1
+↳ bad c, d
+↳ n == 1 → false
+↳   n → 2
+✘ Test two(n:s:) with 2 test cases failed after 0.001 seconds with 1 issue.
+◇ Test "has a display name" started.
+✘ Test "has a display name" recorded an issue at T.swift:22:5: Expectation failed: add(1, 1) == 3
+↳ multi
+  line comment
+↳ add(1, 1) == 3 → false
+↳   add(1, 1) → 2
+✘ Test "has a display name" failed after 0.001 seconds with 1 issue.
+◇ Test thrower() started.
+✘ Test thrower() recorded an issue at T.swift:25:2: Caught error: Boom()
+✘ Test thrower() failed after 0.001 seconds with 1 issue.
+◇ Test known() started.
+━ Test known() recorded a known issue at T.swift:30:34: Issue recorded
+↳ expected to fail
+━ Test known() passed after 0.001 seconds with 1 known issue.
+◇ Test warns() started.
+⚠︎ Test warns() recorded a warning at T.swift:34:17: Issue recorded
+↳ just a warning
+✔ Test warns() passed after 0.001 seconds with 1 warning.
+◇ Suite Outer started.
+◇ Test inner() started.
+✘ Test inner() recorded an issue at T.swift:39:9: Expectation failed: Bool(false)
+↳ Bool(false) → false
+↳   false → ()
+✘ Test inner() failed after 0.001 seconds with 1 issue.
+✘ Suite Outer failed after 0.001 seconds with 1 issue.
+◇ Suite "Nice Suite" started.
+◇ Test inner() started.
+✘ Test inner() recorded an issue at T.swift:45:9: Expectation failed: add(0, 0) == 1
+↳ add(0, 0) == 1 → false
+↳   add(0, 0) → 0
+✘ Test inner() failed after 0.001 seconds with 1 issue.
+✘ Suite "Nice Suite" failed after 0.001 seconds with 1 issue.
+◇ Test stCrash() started.
+✔ Test stCrash() passed after 0.001 seconds.
+✘ Test run with 13 tests in 2 suites failed after 0.003 seconds with 14 issues (including 1 warning and 1 known issue).
+Note: Some test targets reported failures:
+  - LibTests (XCTest)
+  - LibTests (Swift Testing)
