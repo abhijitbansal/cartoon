@@ -433,15 +433,16 @@ Further limits, per tool:
   (also after `npm|pnpm|yarn|bun test --`), `--init` for jest, vitest,
   eslint, tsc and rspec, and `tsc --clean` are never wrapped.
   `pre-commit` is wrapped for `run` only. `npx`/`bunx`/`pnpx` launch only
-  `jest`, `vitest`, `tsc`, `eslint`, and `uvx` only allowlisted tools, by
-  their plain name: a package spec with an owner, scope, host or URL is
-  refused.
+  `jest`, `vitest`, `tsc`, `eslint`, and `uvx` (or `uv tool run`)
+  only `pytest`, `ruff`, `mypy`, `pre-commit`. The name must match exactly;
+  any other package spec is refused.
 - Flags that load or run code from outside the project are refused per tool:
   `go test -exec/-toolexec`, `cargo --config/-Z/+toolchain`,
   `make -f/-C/NAME=value`, `jest|vitest --config/--setupFiles`, `vitest --execArgv`,
   `pytest -p <plugin>/-c/--rootdir`, `mypy --config-file`,
   `gradle -I/-D/-P`, `mvn -s/-f`, `dotnet -p:` and the like. So is
-  `pytest --pastebin`, which uploads output.
+  `pytest --pastebin`, which uploads output, and an `@file` argument to a
+  tool that expands it, since the file can hold any of these flags.
 - xcodebuild is an allowlist: only the actions `test`,
   `test-without-building`, `build`, `build-for-testing` and `clean`, known
   build and test flags, and simulator or macOS destinations. Any mode switch
