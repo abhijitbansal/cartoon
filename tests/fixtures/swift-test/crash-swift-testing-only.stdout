@@ -1,0 +1,8 @@
+[1/1] Testing LibTests.X/testCrash
+◇ Test run started.
+↳ Testing Library Version: 2503
+↳ Target Platform: arm64e-apple-macos14.0
+◇ Test stCrash() started.
+LibTests/T.swift:79: Fatal error: swift testing precondition
+Note: Some test targets reported failures:
+  - LibTests (Swift Testing)

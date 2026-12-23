@@ -1,0 +1,4 @@
+Building for debugging...
+[1 / 5]
+Build complete! (0.62 sec)
+error: Process '/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/libexec/swift/pm/swiftpm-testing-helper --test-bundle-path /Users/dev/Demo/.build/out/Products/Debug/LibTests.xctest/Contents/MacOS/LibTests --parallel --filter stCrash --xunit-output /tmp/cr5-swift-testing.xml /Users/dev/Demo/.build/out/Products/Debug/LibTests.xctest/Contents/MacOS/LibTests --testing-library swift-testing' exited with unexpected signal code 5

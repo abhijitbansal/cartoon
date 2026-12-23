@@ -1,0 +1,4 @@
+Building for debugging...
+[1 / 5]
+Build complete! (3.10 sec)
+error: Process '/Applications/Xcode.app/Contents/Developer/usr/bin/xctest /Users/dev/Demo/.build/out/Products/Debug/LibTests.xctest' exited with unexpected signal code 5
