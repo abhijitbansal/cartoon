@@ -1,0 +1,29 @@
+   Compiling demo v0.1.0 (/tmp/rs2)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.52s
+     Running unittests src/lib.rs (target/debug/deps/demo-01aee8672a305f11)
+error: test failed, to rerun pass `--lib`
+     Running tests/alpha.rs (target/debug/deps/alpha-b84a5cdd05f6a203)
+error: test failed, to rerun pass `--test alpha`
+     Running tests/c.rs (target/debug/deps/c-56d0ee6763f45ae4)
+error: test failed, to rerun pass `--test c`
+
+Caused by:
+  process didn't exit successfully: `/tmp/rs2/target/debug/deps/c-56d0ee6763f45ae4 --test-threads=1` (signal: 6, SIGABRT: process abort signal)
+     Running tests/own.rs (target/debug/deps/own-3211fcb449d4d2f6)
+OWNFAIL reason
+error: test failed, to rerun pass `--test own`
+     Running tests/printer.rs (target/debug/deps/printer-82c45b30c68952a0)
+error: test failed, to rerun pass `--test printer`
+
+Caused by:
+  process didn't exit successfully: `/tmp/rs2/target/debug/deps/printer-82c45b30c68952a0 --test-threads=1` (exit status: 1)
+     Running tests/zfail.rs (target/debug/deps/zfail-5a50d8f69a5c9b8d)
+error: test failed, to rerun pass `--test zfail`
+   Doc-tests demo
+error: 6 targets failed:
+    `--lib`
+    `--test alpha`
+    `--test c`
+    `--test own`
+    `--test printer`
+    `--test zfail`

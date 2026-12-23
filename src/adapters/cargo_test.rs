@@ -8,7 +8,7 @@ use super::{basename, Adapter, AdapterReport, ParseOutcome, Prepared};
 use crate::runner::Captured;
 use anyhow::{Context, Result};
 use regex::{Match, Regex};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 pub struct CargoTest;
@@ -412,18 +412,30 @@ fn parse_cargo_test(stdout: &str, stderr: &str) -> Result<TestReport> {
 /// Last lines of a dead test binary's own stderr kept in its trace.
 const DEAD_TRACE_LINES: usize = 10;
 
-/// A test target cargo reports as failed.
-struct FailedTarget<'a> {
-    /// `--lib`, `--test crash`, `--doc`, ...
-    spec: &'a str,
+/// One test binary cargo started, as stderr tells it.
+#[derive(Default)]
+struct TestRun<'a> {
+    /// `--lib`, `--test crash`, `--doc`, ... when cargo says it failed.
+    spec: Option<&'a str>,
     /// The status in cargo's `Caused by:` block. libtest's own exit after
     /// failing tests (101) has none.
     status: Option<&'a str>,
-    /// What stderr held between the target's `Running` line and the error.
+    /// What stderr held between the run's `Running` line and its error.
     output: Vec<&'a str>,
 }
 
-fn failed_targets(stderr: &str) -> Vec<FailedTarget<'_>> {
+impl TestRun<'_> {
+    /// Stderr text that libtest's own panic reports do not explain.
+    fn printed_its_own(&self) -> bool {
+        !self.output.is_empty()
+            && !self
+                .output
+                .iter()
+                .any(|l| l.starts_with("thread '") && !l.starts_with("thread 'main'"))
+    }
+}
+
+fn test_runs(stderr: &str) -> Vec<TestRun<'_>> {
     static RERUN: OnceLock<Regex> = OnceLock::new();
     static STATUS: OnceLock<Regex> = OnceLock::new();
     let rerun = re(
@@ -435,19 +447,24 @@ fn failed_targets(stderr: &str) -> Vec<FailedTarget<'_>> {
         r"^\s+process didn't exit successfully: .*` \((.+)\)$",
     );
     let lines: Vec<&str> = stderr.lines().map(str::trim_end).collect();
-    let mut targets = Vec::new();
-    let mut start = 0;
+    let mut runs = Vec::new();
+    let (mut start, mut running) = (0, false);
     for (i, line) in lines.iter().enumerate() {
         let t = line.trim_start();
-        if t.starts_with("Running ") || t.starts_with("Doc-tests ") {
-            start = i + 1;
+        // cargo indents its own status words.
+        let indented = t.len() < line.len();
+        if indented && (t.starts_with("Running ") || t.starts_with("Doc-tests ")) {
+            if running {
+                runs.push(TestRun::default());
+            }
+            (start, running) = (i + 1, true);
         } else if let Some(c) = rerun.captures(line) {
             let cause = (i + 1..lines.len())
                 .find(|&j| !lines[j].is_empty())
                 .filter(|&j| lines[j] == "Caused by:")
                 .and_then(|j| status.captures(lines.get(j + 1)?));
-            targets.push(FailedTarget {
-                spec: c.get(1).map_or("", |m| m.as_str()),
+            runs.push(TestRun {
+                spec: c.get(1).map(|m| m.as_str()),
                 status: cause.and_then(|c| c.get(1)).map(|m| m.as_str()),
                 output: lines[start.min(i)..i]
                     .iter()
@@ -455,10 +472,169 @@ fn failed_targets(stderr: &str) -> Vec<FailedTarget<'_>> {
                     .filter(|l| !l.is_empty())
                     .collect(),
             });
-            start = i + 1;
+            (start, running) = (i + 1, false);
         }
     }
-    targets
+    if running {
+        runs.push(TestRun::default());
+    }
+    runs
+}
+
+/// One libtest run in stdout, from `running N tests` to `test result:`.
+#[derive(Default)]
+struct Segment<'a> {
+    /// Whether the result line says `FAILED`; `None` when the binary died
+    /// before printing one.
+    result: Option<bool>,
+    /// Tests marked `FAILED` as they ran.
+    failed: Vec<&'a str>,
+}
+
+/// The segments of `stdout`, and the lines outside all of them.
+fn segments(stdout: &str) -> (Vec<Segment<'_>>, Vec<&str>) {
+    static HEADER: OnceLock<Regex> = OnceLock::new();
+    static FAILED_LINE: OnceLock<Regex> = OnceLock::new();
+    // A binary that died mid-line has the next one's header glued to it.
+    let header = re(&HEADER, r"^(?:test .+ \.\.\. )?running \d+ tests?$");
+    let failed_line = re(&FAILED_LINE, r"^test (.+?) \.\.\. FAILED$");
+    let (mut out, mut stray) = (Vec::new(), Vec::new());
+    let mut open: Option<Segment> = None;
+    // Past `failures:` a segment holds test output, which may say anything.
+    let mut in_report = false;
+    for line in stdout.lines() {
+        if !in_report && header.is_match(line) {
+            out.extend(open.replace(Segment::default()));
+        } else if line == "failures:" || line == "successes:" {
+            in_report = open.is_some();
+        } else if line.starts_with("test result: ") {
+            let mut segment = open.take().unwrap_or_default();
+            segment.result = Some(line.starts_with("test result: FAILED"));
+            out.push(segment);
+            in_report = false;
+        } else if let Some(segment) = open.as_mut() {
+            if let Some(name) = failed_line.captures(line).and_then(|c| c.get(1)) {
+                if !in_report {
+                    segment.failed.push(name.as_str());
+                }
+            }
+        } else if !line.trim().is_empty() {
+            stray.push(line);
+        }
+    }
+    out.extend(open);
+    (out, stray)
+}
+
+/// A status that means the binary crashed, not that it chose to exit.
+fn is_crash(status: &str) -> bool {
+    status.starts_with("signal") || status.contains("0x")
+}
+
+/// Score of giving `run` this segment, `None` when it cannot have printed it.
+/// Any pairing outweighs the hints that break ties.
+fn pair_score(run: &TestRun, segment: &Segment) -> Option<u64> {
+    const PAIR: u64 = 1_000;
+    let hint = match (run.spec, run.status, segment.result) {
+        (None, _, Some(false)) => false,
+        (Some(_), None, Some(true)) => !run.printed_its_own(),
+        (Some(_), Some(status), result) => result.is_none() && is_crash(status),
+        _ => return None,
+    };
+    Some(PAIR + u64::from(hint))
+}
+
+/// Score of `run` having printed no segment at all.
+fn lone_score(run: &TestRun) -> u64 {
+    u64::from(run.spec.is_some() && run.status.is_none() && run.printed_its_own())
+}
+
+/// What a run may have printed, over all the best ways of matching runs to
+/// segments.
+#[derive(Default, Clone)]
+struct Printed {
+    nothing: bool,
+    failed_result: bool,
+    other_segment: bool,
+}
+
+struct Alignment {
+    runs: Vec<Printed>,
+    /// The run owning each segment in one best matching.
+    owner: Vec<Option<usize>>,
+    /// Whether each run has no segment in that matching.
+    lone: Vec<bool>,
+}
+
+/// Runs and segments come in the same order, but a `harness = false` binary
+/// may print no segment, so they are aligned rather than zipped.
+fn align(runs: &[TestRun], segments: &[Segment]) -> Alignment {
+    let (n, m) = (runs.len(), segments.len());
+    // `rest[i][j]`: best score of runs[i..] against segments[j..];
+    // `done[i][j]`: of runs[..i] against segments[..j].
+    let mut rest = vec![vec![0u64; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..=m).rev() {
+            let mut best = lone_score(&runs[i]) + rest[i + 1][j];
+            if j < m {
+                best = best.max(rest[i][j + 1]);
+                if let Some(score) = pair_score(&runs[i], &segments[j]) {
+                    best = best.max(score + rest[i + 1][j + 1]);
+                }
+            }
+            rest[i][j] = best;
+        }
+    }
+    let mut done = vec![vec![0u64; m + 1]; n + 1];
+    for i in 1..=n {
+        for j in 0..=m {
+            let mut best = done[i - 1][j] + lone_score(&runs[i - 1]);
+            if j > 0 {
+                best = best.max(done[i][j - 1]);
+                if let Some(score) = pair_score(&runs[i - 1], &segments[j - 1]) {
+                    best = best.max(score + done[i - 1][j - 1]);
+                }
+            }
+            done[i][j] = best;
+        }
+    }
+    let mut printed = vec![Printed::default(); n];
+    for (i, run) in runs.iter().enumerate() {
+        for j in 0..=m {
+            printed[i].nothing |= done[i][j] + lone_score(run) + rest[i + 1][j] == rest[0][0];
+            let Some(segment) = segments.get(j) else {
+                continue;
+            };
+            let Some(score) = pair_score(run, segment) else {
+                continue;
+            };
+            if done[i][j] + score + rest[i + 1][j + 1] == rest[0][0] {
+                match segment.result {
+                    Some(true) => printed[i].failed_result = true,
+                    _ => printed[i].other_segment = true,
+                }
+            }
+        }
+    }
+    let mut owner = vec![None; m];
+    let mut lone = vec![true; n];
+    let (mut i, mut j) = (0, 0);
+    while i < n {
+        let pair = segments.get(j).and_then(|s| pair_score(&runs[i], s));
+        if pair.is_some_and(|score| score + rest[i + 1][j + 1] == rest[i][j]) {
+            (owner[j], lone[i]) = (Some(i), false);
+            (i, j) = (i + 1, j + 1);
+        } else if lone_score(&runs[i]) + rest[i + 1][j] == rest[i][j] {
+            i += 1;
+        } else {
+            j += 1;
+        }
+    }
+    Alignment {
+        runs: printed,
+        owner,
+        lone,
+    }
 }
 
 /// The line of a dead binary's output that says why.
@@ -474,82 +650,126 @@ fn death_reason<'a>(output: &[&'a str]) -> Option<&'a str> {
     Some(output[at])
 }
 
-fn target_failure(target: &FailedTarget<'_>, why: String) -> Failure {
-    let mut msg = why;
-    if let Some(reason) = death_reason(&target.output) {
-        msg.push_str("; ");
-        msg.push_str(reason);
-    }
-    let skip = target.output.len().saturating_sub(DEAD_TRACE_LINES);
-    let mut trace = Vec::new();
+/// The last `DEAD_TRACE_LINES` of `lines`, with a marker for the rest.
+fn tail<S: AsRef<str>>(lines: &[S]) -> Vec<String> {
+    let skip = lines.len().saturating_sub(DEAD_TRACE_LINES);
+    let mut out = Vec::new();
     if skip > 0 {
-        trace.push(format!("\u{2026} +{skip} lines omitted (see raw_log)"));
+        out.push(format!("\u{2026} +{skip} lines omitted (see raw_log)"));
     }
-    trace.extend(target.output[skip..].iter().map(|l| l.to_string()));
+    out.extend(lines[skip..].iter().map(|l| l.as_ref().to_string()));
+    out
+}
+
+fn unexplained(id: String, msg: String, trace: Vec<String>) -> Failure {
     Failure {
-        id: target.spec.to_string(),
+        id,
         loc: String::new(),
         msg,
         trace,
     }
 }
 
-/// Failures the `test result:` lines cannot show: a binary that died before
-/// printing one, and the tests it had already marked `FAILED`.
+fn target_failure(spec: &str, output: &[&str], why: String) -> Failure {
+    let mut msg = why;
+    if let Some(reason) = death_reason(output) {
+        msg.push_str("; ");
+        msg.push_str(reason);
+    }
+    unexplained(spec.to_string(), msg, tail(output))
+}
+
+/// Failed targets whose stdout shows no result of their own. One that must
+/// have printed a `FAILED` result is already counted by it.
+fn unreported_targets(runs: &[TestRun], alignment: &Alignment, stray: &[&str]) -> Vec<Failure> {
+    let mut out = Vec::new();
+    // Silent targets that may or may not be the one without a result.
+    let mut unsure: Vec<usize> = Vec::new();
+    for (i, run) in runs.iter().enumerate() {
+        let Some(spec) = run.spec else {
+            continue;
+        };
+        let printed = &alignment.runs[i];
+        match run.status {
+            Some(status) if printed.nothing || printed.other_segment => {
+                let why = if is_crash(status) {
+                    "test binary died:"
+                } else {
+                    "test target exited with"
+                };
+                out.push(target_failure(spec, &run.output, format!("{why} {status}")));
+            }
+            None if printed.nothing && printed.failed_result => unsure.push(i),
+            None if printed.nothing => {
+                let why = "test target failed with no result".to_string();
+                let mut failure = target_failure(spec, &run.output, why);
+                if run.output.is_empty() {
+                    failure.trace = tail(stray);
+                }
+                out.push(failure);
+            }
+            _ => {}
+        }
+    }
+    let lone = unsure.iter().filter(|&&i| alignment.lone[i]).count();
+    if lone > 0 {
+        let specs: Vec<&str> = unsure.iter().filter_map(|&i| runs[i].spec).collect();
+        let mut lines: Vec<String> = stray.iter().map(|l| format!("stdout: {l}")).collect();
+        for &i in &unsure {
+            let spec = runs[i].spec.unwrap_or_default();
+            lines.extend(runs[i].output.iter().map(|l| format!("{spec}: {l}")));
+        }
+        let msg = format!(
+            "a test target failed with no result, one of: {}",
+            specs.join(", ")
+        );
+        out.extend(
+            (1..=lone)
+                .map(|n| unexplained(format!("(failed target {n})"), msg.clone(), tail(&lines))),
+        );
+    }
+    out
+}
+
+/// Tests a binary marked `FAILED` before it died, so never summarised.
+fn lost_tests(runs: &[TestRun], segments: &[Segment], alignment: &Alignment) -> Vec<Failure> {
+    let mut out = Vec::new();
+    for (segment, owner) in segments.iter().zip(&alignment.owner) {
+        if segment.result.is_some() {
+            continue;
+        }
+        let target = owner
+            .and_then(|i| runs[i].spec)
+            .map(|spec| format!(" (`{spec}`)"))
+            .unwrap_or_default();
+        let mut seen = HashSet::new();
+        for line in &segment.failed {
+            let name = [" - should panic", " - compile fail", " - compile"]
+                .iter()
+                .find_map(|suffix| line.strip_suffix(suffix))
+                .unwrap_or(line);
+            if seen.insert(name) {
+                let msg = format!(
+                    "failed before its test binary died, so its message was never printed{target}"
+                );
+                out.push(unexplained(name.to_string(), msg, Vec::new()));
+            }
+        }
+    }
+    out
+}
+
+/// Failures the `test result:` lines cannot show, each test binary judged by
+/// its own part of stdout.
 fn dead_binary_failures(stdout: &str, stderr: &str) -> Vec<Failure> {
-    static FAILED_LINE: OnceLock<Regex> = OnceLock::new();
-    static FAILED_RESULT: OnceLock<Regex> = OnceLock::new();
-    let targets = failed_targets(stderr);
-    let mut out: Vec<Failure> = targets
-        .iter()
-        .filter_map(|t| {
-            let status = t.status?;
-            Some(target_failure(t, format!("test binary died: {status}")))
-        })
-        .collect();
-    // A failed target without a `Caused by:` should have printed a FAILED
-    // result (`harness = false` targets print none).
-    let silent: Vec<&FailedTarget<'_>> = targets.iter().filter(|t| t.status.is_none()).collect();
-    let results = re(&FAILED_RESULT, r"(?m)^test result: FAILED\.")
-        .find_iter(stdout)
-        .count();
-    if silent.len() > results {
-        if results == 0 {
-            out.extend(
-                silent
-                    .iter()
-                    .map(|t| target_failure(t, "test target failed with no result".into())),
-            );
-        } else {
-            let specs: Vec<&str> = silent.iter().map(|t| t.spec).collect();
-            out.extend((results..silent.len()).map(|n| Failure {
-                id: format!("(failed target {})", n - results + 1),
-                loc: String::new(),
-                msg: format!(
-                    "a test target failed with no result, one of: {}",
-                    specs.join(", ")
-                ),
-                trace: Vec::new(),
-            }));
-        }
+    let runs = test_runs(stderr);
+    if runs.iter().all(|r| r.spec.is_none()) {
+        return Vec::new();
     }
-    if out.is_empty() {
-        return out;
-    }
-    let summarised = failing_names(stdout);
-    let mut seen: Vec<&str> = Vec::new();
-    for c in re(&FAILED_LINE, r"(?m)^test (.+?) \.\.\. FAILED$").captures_iter(stdout) {
-        let name = c.get(1).map_or("", |m| m.as_str());
-        if !summarised.iter().any(|n| n == name) && !seen.contains(&name) {
-            seen.push(name);
-        }
-    }
-    out.extend(seen.into_iter().map(|name| Failure {
-        id: name.to_string(),
-        loc: String::new(),
-        msg: "failed before its test binary died, so its message was never printed".into(),
-        trace: Vec::new(),
-    }));
+    let (segments, stray) = segments(stdout);
+    let alignment = align(&runs, &segments);
+    let mut out = unreported_targets(&runs, &alignment, &stray);
+    out.extend(lost_tests(&runs, &segments, &alignment));
     out
 }
 
@@ -1122,6 +1342,88 @@ error: test failed, to rerun pass `--test own`
         assert_eq!((r.total, r.failed), (2, 1));
         let f = failure(&r, "--test own");
         assert!(f.msg.contains("tests/own.rs:2:5"), "{}", f.msg);
+    }
+
+    /// Real `cargo test --no-fail-fast` of seven targets: the lib (with two
+    /// failing `should_panic` tests), `alpha` and `zfail` fail normally, `c`
+    /// aborts, `own` (`harness = false`) exits 101 printing no result, and
+    /// `printer` (`harness = false`) prints a `FAILED` result and exits 1.
+    fn mixed_targets() -> TestReport {
+        parse_test(
+            &fixture("mixed-targets.stdout"),
+            &fixture("mixed-targets.stderr"),
+        )
+    }
+
+    fn ids(r: &TestReport) -> Vec<&str> {
+        r.failures.iter().map(|f| f.id.as_str()).collect()
+    }
+
+    #[test]
+    fn should_panic_failures_are_listed_once() {
+        let r = mixed_targets();
+        let all = ids(&r);
+        assert!(
+            !all.iter().any(|i| i.contains(" - should panic")),
+            "{all:?}"
+        );
+        assert!(failure(&r, "tests::sp").msg.contains("SPWRONG"));
+    }
+
+    #[test]
+    fn a_silent_target_is_named_with_its_own_output() {
+        let r = mixed_targets();
+        let f = failure(&r, "--test own");
+        assert!(f.trace.iter().any(|l| l == "OWNFAIL reason"), "{f:?}");
+        assert!(!ids(&r).iter().any(|i| i.starts_with("(failed target")));
+    }
+
+    #[test]
+    fn a_harness_that_printed_its_result_gets_no_second_row() {
+        let r = mixed_targets();
+        assert!(!ids(&r).contains(&"--test printer"), "{:?}", ids(&r));
+        assert_eq!(r.failed, 9, "{:?}", ids(&r));
+        assert_eq!(r.failures.len(), 9, "{:?}", ids(&r));
+    }
+
+    #[test]
+    fn a_dead_binary_keeps_a_failure_named_like_an_earlier_one() {
+        let r = mixed_targets();
+        let bad: Vec<&Failure> = r.failures.iter().filter(|f| f.id == "bad").collect();
+        assert_eq!(bad.len(), 2, "{:?}", ids(&r));
+        assert!(bad.iter().any(|f| f.msg.contains("ALPHABAD")));
+        assert!(bad.iter().any(|f| f.msg.contains("`--test c`")), "{bad:?}");
+    }
+
+    #[test]
+    fn an_ordinary_non_zero_exit_is_not_called_died() {
+        let r = parse_test(
+            &fixture("crashed-binary.stdout"),
+            &fixture("crashed-binary.stderr"),
+        );
+        let f = failure(&r, "--test exits");
+        assert!(!f.msg.contains("died"), "{}", f.msg);
+        assert!(f.msg.contains("exit status: 3"), "{}", f.msg);
+    }
+
+    #[test]
+    fn a_silent_target_that_cannot_be_told_apart_names_only_the_candidates() {
+        // `own` printed to stdout only, so nothing says whether it or `b` is
+        // the target without a result; `a` ran first and passed.
+        let stdout = format!(
+            "{PASSED_ONE}\nOWNOUT reason\nrunning 1 test\ntest t ... FAILED\n\nfailures:\n    t\n\ntest result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+        );
+        let stderr = "     Running tests/a.rs (target/debug/deps/a-1)
+     Running tests/own.rs (target/debug/deps/own-1)
+error: test failed, to rerun pass `--test own`
+     Running tests/b.rs (target/debug/deps/b-1)
+error: test failed, to rerun pass `--test b`
+";
+        let r = parse_test(&stdout, stderr);
+        assert_eq!((r.failed, r.failures.len()), (2, 2), "{:?}", ids(&r));
+        let f = failure(&r, "(failed target 1)");
+        assert!(f.msg.contains("--test own, --test b"), "{}", f.msg);
+        assert!(f.trace.iter().any(|l| l.contains("OWNOUT reason")), "{f:?}");
     }
 
     #[test]
