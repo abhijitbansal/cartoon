@@ -204,6 +204,30 @@ const ARG_POLICIES: &[ArgPolicy] = &[
         ..ArgPolicy::NONE
     },
     ArgPolicy {
+        // npm expands a shortened option name (`--script-sh`), so a prefix of
+        // any of these counts. The last four are mypy's, for a test script
+        // that runs it.
+        tools: &["npm", "pnpm", "yarn", "bun"],
+        long: &[
+            "scriptshell",
+            "shell",
+            "userconfig",
+            "globalconfig",
+            "config",
+            "prefix",
+            "nodeoptions",
+            "registry",
+            "call",
+            "workspace",
+            "pythonexecutable",
+            "installtypes",
+            "customtypesheddir",
+            "shadowfile",
+        ],
+        abbrev: true,
+        ..ArgPolicy::NONE
+    },
+    ArgPolicy {
         tools: &["eslint"],
         long: &[
             "config",

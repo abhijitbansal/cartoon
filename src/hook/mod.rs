@@ -2476,6 +2476,14 @@ mod tests {
             "npm test -- -o python_files=x",
             "npm test -- --override-ini=addopts=-pplugin",
             "yarn test -p plugin",
+            // npm expands shortened names of its own options.
+            "npm test --script-sh=sub/x",
+            "npm test --script-s ./sub/x",
+            "npm run test --userconf=sub/rc",
+            "npm t --globalc=sub/rc",
+            "npm test --prefi=sub",
+            "npm test --node-opt=x",
+            "npm test -- --python-exec=sub/x",
             // npm hands an option it does not know to the test script.
             "npm test --filter @scope/pkg",
             "npm test --filter @../x",
