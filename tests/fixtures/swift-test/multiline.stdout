@@ -1,0 +1,76 @@
+[1/4] Testing LibTests.Z/testSkipped
+[2/4] Testing LibTests.Z/testPasses
+[3/4] Testing LibTests.Z/testBlankFail
+[4/4] Testing LibTests.Z/testBlankThrow
+Test Suite 'Selected tests' started at 2026-12-22 20:09:58.925.
+Test Suite 'LibTests.xctest' started at 2026-12-22 20:09:58.934.
+Test Suite 'Z' started at 2026-12-22 20:09:58.934.
+Test Case '-[LibTests.Z testBlankFail]' started.
+/Users/dev/Demo/Tests/LibTests/Review.swift:39: error: -[LibTests.Z testBlankFail] : failed - XB1
+XB2
+
+XB4
+Test Case '-[LibTests.Z testBlankFail]' failed (2.499 seconds).
+Test Suite 'Z' failed at 2026-12-22 20:10:01.433.
+	 Executed 1 test, with 1 failure (0 unexpected) in 2.499 (2.499) seconds
+Test Suite 'LibTests.xctest' failed at 2026-12-22 20:10:01.433.
+	 Executed 1 test, with 1 failure (0 unexpected) in 2.499 (2.499) seconds
+Test Suite 'Selected tests' failed at 2026-12-22 20:10:01.433.
+	 Executed 1 test, with 1 failure (0 unexpected) in 2.499 (2.508) seconds
+
+Test Suite 'Selected tests' started at 2026-12-22 20:09:58.925.
+Test Suite 'LibTests.xctest' started at 2026-12-22 20:09:58.927.
+Test Suite 'Z' started at 2026-12-22 20:09:58.927.
+Test Case '-[LibTests.Z testBlankThrow]' started.
+/Users/dev/Demo/Tests/LibTests/Review.swift:43: error: -[LibTests.Z testBlankThrow] : failed: caught error: "ERRLINE1
+
+ERRLINE3"
+Test Case '-[LibTests.Z testBlankThrow]' failed (3.153 seconds).
+Test Suite 'Z' failed at 2026-12-22 20:10:02.086.
+	 Executed 1 test, with 1 failure (1 unexpected) in 3.153 (3.160) seconds
+Test Suite 'LibTests.xctest' failed at 2026-12-22 20:10:02.086.
+	 Executed 1 test, with 1 failure (1 unexpected) in 3.153 (3.160) seconds
+Test Suite 'Selected tests' failed at 2026-12-22 20:10:02.086.
+	 Executed 1 test, with 1 failure (1 unexpected) in 3.153 (3.161) seconds
+
+◇ Test run started.
+↳ Testing Library Version: 2503
+↳ Target Platform: arm64e-apple-macos14.0
+◇ Suite A started.
+◇ Test blankThrow() started.
+◇ Suite B started.
+◇ Test q() started.
+◇ Test q() started.
+◇ Test blankValues() started.
+◇ Test blankRecord() started.
+✘ Test blankRecord() recorded an issue at Review.swift:30:17: Issue recorded
+↳ AM1
+  AM2
+  
+  AM4
+✘ Test blankRecord() failed after 0.001 seconds with 1 issue.
+✘ Test blankThrow() recorded an issue at Review.swift:25:2: Caught error: ERRLINE1
+
+ERRLINE3
+✘ Test blankThrow() failed after 0.001 seconds with 1 issue.
+✘ Test blankValues() recorded an issue at Review.swift:34:5: Expectation failed: "a\nb\n\nc" == "a\nb\n\nd"
+↳ "a\nb\n\nc" == "a\nb\n\nd" → false
+↳   "a\nb\n\nc" → "a
+    b
+    
+    c"
+↳   "a\nb\n\nd" → "a
+    b
+    
+    d"
+✘ Test blankValues() failed after 0.001 seconds with 1 issue.
+✘ Test q() recorded an issue at Review.swift:16:6: Caught error: col1	col2
+✘ Test q() recorded an issue at Review.swift:10:6: Caught error: col1	col2
+✘ Test q() failed after 0.001 seconds with 1 issue.
+✘ Test q() failed after 0.001 seconds with 1 issue.
+✘ Suite B failed after 0.001 seconds with 1 issue.
+✘ Suite A failed after 0.001 seconds with 1 issue.
+✘ Test run with 5 tests in 2 suites failed after 0.001 seconds with 5 issues.
+Note: Some test targets reported failures:
+  - LibTests (XCTest)
+  - LibTests (Swift Testing)
