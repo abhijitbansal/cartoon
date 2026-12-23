@@ -326,11 +326,13 @@ fn logs_grep(pattern: &str, run_id: Option<&str>, context: usize) -> anyhow::Res
         Some(id) => id.to_string(),
         None => crate::archive::last_id().ok_or_else(|| anyhow::anyhow!("no archived runs yet"))?,
     };
-    let (_, stdout, stderr) = crate::archive::load(&id)?;
+    let run = crate::archive::load(&id)?;
     let re = regex::Regex::new(pattern).map_err(|e| anyhow::anyhow!("invalid pattern: {e}"))?;
-    Ok(crate::logs_cmd::render_grep(
-        &id, &stdout, &stderr, &re, context,
-    ))
+    let mut out = crate::logs_cmd::grep_run(&id, &run, &re, context)?;
+    for problem in &run.unreadable {
+        out.push_str(&format!("cartoon: {problem}\n"));
+    }
+    Ok(out)
 }
 
 fn logs_list(limit: usize) -> String {

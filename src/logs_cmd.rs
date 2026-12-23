@@ -12,9 +12,22 @@ pub fn run(query: LogsQuery) -> Result<i32> {
         }
         LogsQuery::Show { sel, stream } => {
             let id = resolve_sel(sel)?;
-            let (meta, stdout, stderr) = archive::load(&id)?;
-            println!("{}", render_show(&meta, &stdout, &stderr, &stream));
-            Ok(0)
+            let run = archive::load(&id)?;
+            println!(
+                "{}",
+                render_show(&run.meta, &run.stdout, &run.stderr, &stream)
+            );
+            // Only the logs that were asked for matter.
+            let other = match stream {
+                StreamSel::Stdout => "stderr.log",
+                StreamSel::Stderr => "stdout.log",
+                _ => "",
+            };
+            fail_on_unreadable(
+                run.unreadable
+                    .iter()
+                    .filter(|u| other.is_empty() || !u.contains(other)),
+            )
         }
         LogsQuery::Grep {
             sel,
@@ -22,13 +35,37 @@ pub fn run(query: LogsQuery) -> Result<i32> {
             context,
         } => {
             let id = resolve_sel(sel)?;
-            let (_, stdout, stderr) = archive::load(&id)?;
+            let run = archive::load(&id)?;
             let re =
                 regex::Regex::new(&pattern).map_err(|e| anyhow::anyhow!("invalid pattern: {e}"))?;
-            print!("{}", render_grep(&id, &stdout, &stderr, &re, context));
-            Ok(0)
+            print!("{}", grep_run(&id, &run, &re, context)?);
+            fail_on_unreadable(run.unreadable.iter())
         }
     }
+}
+
+/// Exit code 0, or an error naming the logs that could not be read.
+fn fail_on_unreadable<'a>(unreadable: impl Iterator<Item = &'a String>) -> Result<i32> {
+    let all: Vec<&str> = unreadable.map(String::as_str).collect();
+    if all.is_empty() {
+        return Ok(0);
+    }
+    anyhow::bail!(all.join("; "))
+}
+
+/// The matches in a run. "No matches" is an answer only when both logs could
+/// be read, so an unreadable one is an error unless the other has matches.
+pub fn grep_run(
+    id: &str,
+    run: &archive::LoadedRun,
+    re: &regex::Regex,
+    context: usize,
+) -> Result<String> {
+    let has_match = |text: &str| text.lines().any(|l| re.is_match(l));
+    if !run.unreadable.is_empty() && !has_match(&run.stdout) && !has_match(&run.stderr) {
+        anyhow::bail!(run.unreadable.join("; "));
+    }
+    Ok(render_grep(id, &run.stdout, &run.stderr, re, context))
 }
 
 fn resolve_sel(sel: RunSel) -> Result<String> {
