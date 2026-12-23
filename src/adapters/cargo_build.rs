@@ -234,8 +234,52 @@ fn names_symbol(line: &str) -> bool {
     MARKERS.iter().any(|m| line.contains(m))
 }
 
+/// The line saying who refers to the symbol named on line `at`: below it
+/// (ld64, lld) or above it (GNU ld).
+fn caller_of(lines: &[&str], at: usize) -> Option<usize> {
+    let below = lines.get(at + 1);
+    if below.is_some_and(|l| lines[at].ends_with(':') || l.starts_with(">>>")) {
+        Some(at + 1)
+    } else {
+        at.checked_sub(1)
+            .filter(|&i| lines[i].contains("in function"))
+    }
+}
+
+/// The lines of a long linker message worth keeping: the first symbol and its
+/// caller, then the other symbols, then whatever still fits.
+fn linker_keep(lines: &[&str]) -> Vec<bool> {
+    let symbols: Vec<usize> = (0..lines.len())
+        .filter(|&i| names_symbol(lines[i]))
+        .collect();
+    // ld64 opens with a header before the first name.
+    let first = symbols
+        .iter()
+        .position(|&i| !lines[i].starts_with("Undefined symbols"));
+    let head = first.map_or(symbols.len(), |p| p + 1);
+    let caller = first.and_then(|p| caller_of(lines, symbols[p]));
+    let by_priority = symbols[..head]
+        .iter()
+        .copied()
+        .chain(caller)
+        .chain(symbols[head..].iter().copied())
+        .chain(0..lines.len());
+    let mut keep = vec![false; lines.len()];
+    let mut kept = 0;
+    for i in by_priority {
+        if kept == LINKER_LINES {
+            break;
+        }
+        if !keep[i] {
+            keep[i] = true;
+            kept += 1;
+        }
+    }
+    keep
+}
+
 /// A linker error's notes: everything the linker said, without the command
-/// line it was run with. Over `LINKER_LINES`, symbol lines are kept first.
+/// line it was run with, cut to `LINKER_LINES`.
 fn linker_msg(text: &str, children: &[CargoChild]) -> String {
     let mut lines: Vec<&str> = Vec::new();
     let mut command_omitted = false;
@@ -248,13 +292,7 @@ fn linker_msg(text: &str, children: &[CargoChild]) -> String {
             }
         }
     }
-    let mut keep = vec![false; lines.len()];
-    let symbols_first = (0..lines.len())
-        .filter(|&i| names_symbol(lines[i]))
-        .chain((0..lines.len()).filter(|&i| !names_symbol(lines[i])));
-    for i in symbols_first.take(LINKER_LINES) {
-        keep[i] = true;
-    }
+    let keep = linker_keep(&lines);
     let mut out = text.to_string();
     if command_omitted {
         out.push_str("; linker command omitted (see raw_log)");
@@ -264,8 +302,18 @@ fn linker_msg(text: &str, children: &[CargoChild]) -> String {
         out.push_str(line);
     }
     if lines.len() > LINKER_LINES {
+        let symbols = lines
+            .iter()
+            .zip(&keep)
+            .filter(|(line, kept)| !**kept && names_symbol(line))
+            .count();
+        let named = if symbols > 0 {
+            format!(", {symbols} of them name a symbol")
+        } else {
+            String::new()
+        };
         out.push_str(&format!(
-            "; \u{2026} +{} linker lines omitted (see raw_log)",
+            "; \u{2026} +{} linker lines omitted{named} (see raw_log)",
             lines.len() - LINKER_LINES
         ));
     }
@@ -725,6 +773,16 @@ mod tests {
         }
         assert!(msg.contains("linker lines omitted"), "{msg}");
         assert!(!msg.contains("-nodefaultlibs"), "{msg}");
+    }
+
+    #[test]
+    fn many_missing_symbols_keep_a_caller_and_count_the_names_cut() {
+        let diags = fixture_diags("linker-40-symbols.json");
+        let msg = diags[0]["msg"].as_str().unwrap();
+        assert!(msg.contains("_missing_00"), "{msg}");
+        assert!(msg.contains("rl40::main"), "no caller: {msg}");
+        // 40 symbols, a header and one caller against 30 lines.
+        assert!(msg.contains("12 of them name a symbol"), "{msg}");
     }
 
     #[test]
