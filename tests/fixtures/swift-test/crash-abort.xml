@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+
+<testsuites>
+<testsuite name="TestResults" errors="0" tests="4" failures="2" time="4.136615042">
+<testcase classname="LibTests.X" name="testCrash" time="0.212363709">
+</testcase>
+<testcase classname="LibTests.X" name="testAbort" time="0.212748667">
+<failure message="failure"></failure>
+</testcase>
+<testcase classname="LibTests.X" name="testFatal" time="1.8558135">
+</testcase>
+<testcase classname="LibTests.X" name="testMulti" time="1.855689166">
+<failure message="failure"></failure>
+</testcase>
+</testsuite>
+</testsuites>

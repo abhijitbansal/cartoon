@@ -213,6 +213,65 @@ struct CargoSpan {
     label: Option<String>,
 }
 
+/// Most linker output lines kept in one error's message.
+const LINKER_LINES: usize = 30;
+
+/// A linker command line: one line of many quoted arguments.
+fn is_command_line(line: &str) -> bool {
+    line.matches("\" \"").count() >= 3
+}
+
+/// Lines that name a missing symbol: ld64, GNU ld / lld, MSVC.
+fn names_symbol(line: &str) -> bool {
+    const MARKERS: &[&str] = &[
+        "Undefined symbols",
+        "referenced from",
+        "undefined reference",
+        "undefined symbol",
+        "unresolved external",
+        "duplicate symbol",
+    ];
+    MARKERS.iter().any(|m| line.contains(m))
+}
+
+/// A linker error's notes: everything the linker said, without the command
+/// line it was run with. Over `LINKER_LINES`, symbol lines are kept first.
+fn linker_msg(text: &str, children: &[CargoChild]) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    let mut command_omitted = false;
+    for child in children {
+        for line in child.message.lines().map(str::trim) {
+            if is_command_line(line) {
+                command_omitted = true;
+            } else if !line.is_empty() && !line.starts_with("some arguments are omitted") {
+                lines.push(line);
+            }
+        }
+    }
+    let mut keep = vec![false; lines.len()];
+    let symbols_first = (0..lines.len())
+        .filter(|&i| names_symbol(lines[i]))
+        .chain((0..lines.len()).filter(|&i| !names_symbol(lines[i])));
+    for i in symbols_first.take(LINKER_LINES) {
+        keep[i] = true;
+    }
+    let mut out = text.to_string();
+    if command_omitted {
+        out.push_str("; linker command omitted (see raw_log)");
+    }
+    for (line, _) in lines.iter().zip(&keep).filter(|(_, k)| **k) {
+        out.push_str("; ");
+        out.push_str(line);
+    }
+    if lines.len() > LINKER_LINES {
+        out.push_str(&format!(
+            "; \u{2026} +{} linker lines omitted (see raw_log)",
+            lines.len() - LINKER_LINES
+        ));
+    }
+    out
+}
+
 /// An error's one-line message plus what the human renderer shows around
 /// it: the primary span label (`expected \`i32\`, found \`&str\``) and the
 /// `help:` / `note:` children (with a single suggested replacement inline,
@@ -304,16 +363,23 @@ fn parse_lines(stdout: &str) -> Result<(Vec<Value>, u64, u64, bool)> {
             .unwrap_or_default();
         let rule = msg.code.map(|c| c.code).unwrap_or_default();
 
+        let linker = (msg.level == "error" && text.starts_with("linking with "))
+            .then(|| linker_msg(&text, &msg.children));
         // Workspaces / --all-targets recompile and re-report the same
         // diagnostic once per compilation unit; keep the first occurrence.
-        if !seen.insert((loc.clone(), rule.clone(), text.clone())) {
+        // Two binaries' link errors share their first line, so they are told
+        // apart by what the linker said.
+        let key = linker.clone().unwrap_or_else(|| text.clone());
+        if !seen.insert((loc.clone(), rule.clone(), key)) {
             continue;
         }
         let shown = if msg.level == "error" {
             errors += 1;
             // Errors keep the context needed to fix them; warnings stay
             // one line each.
-            compact_error_msg(&text, span.and_then(|s| s.label.as_deref()), &msg.children)
+            linker.unwrap_or_else(|| {
+                compact_error_msg(&text, span.and_then(|s| s.label.as_deref()), &msg.children)
+            })
         } else {
             warnings += 1;
             text
@@ -599,6 +665,72 @@ mod tests {
         // A matched diagnostic explains the failure, so this is NOT an
         // unexplained failure despite the nonzero exit — no raw passthrough.
         assert!(out.passthrough_stdout.is_none());
+    }
+
+    #[test]
+    fn linker_error_keeps_the_symbols_and_drops_the_command_line() {
+        let diags = fixture_diags("linker-error.json");
+        assert_eq!(diags.len(), 1);
+        let msg = diags[0]["msg"].as_str().unwrap();
+        assert!(msg.starts_with("linking with `cc` failed"), "{msg}");
+        assert!(msg.contains("_missing_symbol_abc"), "{msg}");
+        assert!(msg.contains("_other_missing_symbol"), "{msg}");
+        assert!(msg.contains("rl::main"), "{msg}");
+        assert!(!msg.contains("-dead_strip"), "{msg}");
+        assert!(msg.contains("linker command omitted"), "{msg}");
+    }
+
+    /// Hand-authored in the GNU ld shape, with `count` missing symbols and the
+    /// command line and linker output in one note.
+    fn gnu_link_error(bin: &str, count: usize) -> String {
+        let mut note = String::from(
+            "LC_ALL=\"C\" \"cc\" \"-m64\" \"/t/symbols.o\" \"-o\" \"/t/out\" \"-nodefaultlibs\"\n",
+        );
+        for i in 0..count {
+            note.push_str(&format!(
+                "/usr/bin/ld: {bin}.o: in function `main`:\nmain.rs:(.text+0x{i}): undefined reference to `missing_{i}'\n"
+            ));
+        }
+        note.push_str("collect2: error: ld returned 1 exit status\n");
+        json!({
+            "reason": "compiler-message",
+            "message": {
+                "message": "linking with `cc` failed: exit status: 1",
+                "level": "error",
+                "code": null,
+                "spans": [],
+                "children": [{"message": note, "level": "note", "spans": []}],
+            },
+        })
+        .to_string()
+    }
+
+    fn link_diags(stdout: &str) -> Vec<Value> {
+        let prepared = CargoBuild.prepare(argv(&["cargo", "build"]));
+        let out = CargoBuild
+            .parse(&captured(stdout, "", false), &prepared)
+            .unwrap();
+        let AdapterReport::Value(v) = out.report else {
+            panic!("expected value report")
+        };
+        v["diagnostics"].as_array().unwrap().clone()
+    }
+
+    #[test]
+    fn a_long_linker_note_is_cut_with_a_marker_and_keeps_symbols_first() {
+        let diags = link_diags(&gnu_link_error("a", 25));
+        let msg = diags[0]["msg"].as_str().unwrap();
+        for i in 0..25 {
+            assert!(msg.contains(&format!("`missing_{i}'")), "{i}: {msg}");
+        }
+        assert!(msg.contains("linker lines omitted"), "{msg}");
+        assert!(!msg.contains("-nodefaultlibs"), "{msg}");
+    }
+
+    #[test]
+    fn link_errors_of_two_binaries_are_both_listed() {
+        let both = format!("{}\n{}", gnu_link_error("a", 1), gnu_link_error("b", 1));
+        assert_eq!(link_diags(&both).len(), 2);
     }
 
     #[test]

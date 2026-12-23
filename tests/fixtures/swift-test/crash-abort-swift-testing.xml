@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="TestResults" errors="0" tests="10" failures="8" skipped="0" time="0.032459625">
+    <testcase classname="LibTests" name="st()" time="0.010847917" >
+      <failure message="Issue recorded (error): issue one" />
+      <failure message="Expectation failed: add(2, 1) == 9 (error)" />
+    </testcase>
+    <testcase classname="LibTests" name="par(_:)" time="0.02432325" >
+      <failure message="Expectation failed: i == 1 (error)" />
+    </testcase>
+    <testcase classname="LibTests" name="stCrash()" time="0.017767459" />
+    <testcase classname="LibTests" name="known()" time="0.022261209" />
+    <testcase classname="LibTests" name="warns()" time="0.021258792" />
+    <testcase classname="LibTests.Outer" name="inner()" time="0.025555917" >
+      <failure message="Expectation failed: Bool(false) (error)" />
+    </testcase>
+    <testcase classname="LibTests" name="two(n:s:)" time="0.024859125" >
+      <failure message="Expectation failed: n == 1 (error): bad c, d" />
+    </testcase>
+    <testcase classname="LibTests.Other" name="inner()" time="0.026553791" >
+      <failure message="Expectation failed: add(0, 0) == 1 (error)" />
+    </testcase>
+    <testcase classname="LibTests" name="named()" time="0.00346525" >
+      <failure message="Expectation failed: add(1, 1) == 3 (error): multi&#10;line comment" />
+    </testcase>
+    <testcase classname="LibTests" name="thrower()" time="0.0295405" >
+      <failure message="Caught error: Boom() (error)" />
+    </testcase>
+  </testsuite>
+</testsuites>
