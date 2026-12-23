@@ -537,9 +537,8 @@ mod tests {
         }
     }
 
-    /// Hand-written after jest 30's `failureMessages` (jest is not installed
-    /// here): an afterEach error and an `Error.cause` behind jest's own
-    /// frames, in a project directory named `jest-app`.
+    /// Real jest 30: an afterEach error and an `Error.cause` behind jest's
+    /// own frames, in a project directory named `jest-app`.
     #[test]
     fn every_error_message_and_user_frame_survives() {
         let r = parse_json(&fixture("multi-error.json")).unwrap();
@@ -547,9 +546,9 @@ mod tests {
         for want in [
             "cleanup failed: temp dir locked",
             "ECONNREFUSED 127.0.0.1:5432",
-            "a.test.js:3:51",
-            "a.test.js:2:58",
-            "a.test.js:4:58",
+            "a.test.js:3:57",
+            "a.test.js:2:65",
+            "a.test.js:4:68",
         ] {
             assert!(out.contains(want), "missing {want}; got:\n{out}");
         }
