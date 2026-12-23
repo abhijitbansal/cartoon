@@ -2441,8 +2441,9 @@ mod tests {
             "python3.12 -m unittest",
             "cargo clippy --all-targets -- -D warnings",
             "cargo clippy -- -Dwarnings -A clippy::all --deny=dead_code --no-deps",
-            "pnpm test --filter @scope/pkg",
-            "npm test -w @scope/pkg",
+            "npm test -- --coverage -t name",
+            "npm test -- -p no:cacheprovider",
+            "pnpm test --filter pkg",
         ] {
             assert!(wrap_command(cmd).is_some(), "{cmd}");
         }
@@ -2468,6 +2469,16 @@ mod tests {
             "cargo test -- @/tmp/args.txt",
             "npm test -- @scope/pkg",
             "npm test -- -p plugin",
+            "npm test -- -xp plugin",
+            "npm test -- -o python_files=x",
+            "npm test -- --override-ini=addopts=-pplugin",
+            "yarn test -p plugin",
+            // npm hands an option it does not know to the test script.
+            "npm test --filter @scope/pkg",
+            "npm test --filter @../x",
+            "npm test -F @./args.txt",
+            "npm test -w @scope/pkg",
+            "pnpm test --filter @scope/pkg",
             // rustc's own flags pick the linker and load code.
             "cargo clippy -- @args.txt",
             "uv run cargo clippy -- @/tmp/args.txt",

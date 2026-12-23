@@ -65,8 +65,6 @@ const JS_LONG: &[&str] = &[
     "call",
     "scriptshell",
     "nodeoptions",
-    // The test script behind `npm test --` may be pytest.
-    "pastebin",
 ];
 /// Tools that expand `@file` into arguments, and the package managers whose
 /// test script may run one.
@@ -233,7 +231,8 @@ const ARG_POLICIES: &[ArgPolicy] = &[
     },
     ArgPolicy {
         // pytest disables argparse abbreviations (`--confcut` is an error).
-        tools: &["pytest"],
+        // The package managers' test script may be pytest.
+        tools: &["pytest", "npm", "pnpm", "yarn", "bun"],
         long: &[
             "confcutdir",
             "rootdir",
@@ -577,15 +576,11 @@ pub(super) fn tool_args_ok(tool: &str, args: &[&str]) -> bool {
         "mvn" | "mvnw" => args.iter().all(|a| a.starts_with('-') || !a.contains(':')),
         "dotnet" => dotnet_args_ok(args),
         "xcodebuild" => xcodebuild_args_ok(args),
-        // `-p` after `--` loads a plugin when the test script is pytest.
-        "npm" | "pnpm" | "yarn" | "bun" => !args
-            .iter()
-            .skip_while(|a| **a != "--")
-            .any(|a| a.starts_with("-p")),
         _ => true,
     };
-    let has_arg_file = ARG_FILE_TOOLS.contains(&tool)
-        && (0..args.len()).any(|i| args[i].starts_with('@') && !is_package_filter(tool, args, i));
+    // No exception for `--filter @scope/pkg`: npm hands an option it does not
+    // know, and the word after it, to the test script.
+    let has_arg_file = ARG_FILE_TOOLS.contains(&tool) && args.iter().any(|a| a.starts_with('@'));
     special
         && !has_arg_file
         && targets_ok(tool, args)
@@ -627,23 +622,6 @@ fn clippy_rustc_args_ok(args: &[&str]) -> bool {
         }
     }
     true
-}
-
-/// `pnpm test --filter @scope/pkg`: `args[i]` names a workspace package, for
-/// the package manager itself and not for the test script behind `--`.
-fn is_package_filter(tool: &str, args: &[&str], i: usize) -> bool {
-    matches!(tool, "npm" | "pnpm" | "yarn" | "bun")
-        && i > 0
-        && matches!(args[i - 1], "--filter" | "-F" | "--workspace" | "-w")
-        && !args[..i].contains(&"--")
-        && args[i][1..].split_once('/').is_some_and(|(scope, name)| {
-            let plain = |s: &str| {
-                !s.is_empty()
-                    && s.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-            };
-            plain(scope) && plain(name)
-        })
 }
 
 /// Every gradle task, mvn phase or make target in `args` passes
