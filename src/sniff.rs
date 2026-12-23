@@ -18,12 +18,13 @@ use std::sync::OnceLock;
 /// test process, or a test that printed a fatal error and never finished.
 fn says_failed(text: &str) -> bool {
     static BANNER: OnceLock<Regex> = OnceLock::new();
+    static SUCCESS: OnceLock<Regex> = OnceLock::new();
     static VERDICT: OnceLock<Regex> = OnceLock::new();
     let text = &crate::ladder::strip_ansi(text);
     if re(&BANNER, r"\*\* [A-Z][A-Z ]* FAILED \*\*").is_match(text) {
         return true;
     }
-    if text.contains("** TEST SUCCEEDED **") {
+    if re(&SUCCESS, r"\*\* TEST (?:EXECUTE )?SUCCEEDED \*\*").is_match(text) {
         return false;
     }
     let verdict = re(
@@ -42,7 +43,7 @@ pub fn sniff(stdout: &str, stderr: &str, exit: i32) -> Option<(String, &'static 
     // A pipe (`xcodebuild … | tee`) or `ingest` loses the exit code; the
     // tool's own verdict stands in for it.
     let exit = match exit {
-        0 if says_failed(stdout) || says_failed(stderr) => 1,
+        0 if says_failed(&format!("{stdout}\n{stderr}")) => 1,
         code => code,
     };
     if let Some(r) = sniff_xctest(stdout, stderr, exit).filter(|r| explains_exit(r, exit)) {
@@ -560,10 +561,17 @@ mod tests {
     #[test]
     fn retries_and_restarts_in_a_run_that_succeeded_are_not_failures() {
         let log = "Test Case '-[A.B cr]' started.\nT.swift:3: Fatal error: CR\nTest Case '-[A.B cr]' started.\nTest Case '-[A.B cr]' passed (0.001 seconds).\nTest Case '-[A.B f]' started.\n/d/T.swift:9: error: -[A.B f] : boom\nTest Case '-[A.B f]' failed (0.002 seconds).\nTest Case '-[A.B f]' started.\nTest Case '-[A.B f]' passed (0.002 seconds).\nTest Suite 'All tests' failed at 2026-01-01 10:00:00.000.\nExecuted 3 tests, with 1 failure (0 unexpected) in 0.002 (0.003) seconds\n** TEST SUCCEEDED **\n";
-        let (r, _) = sniff(log, "", 0).unwrap();
-        assert!(
-            r.contains("failed: 0") && r.contains("passed on retry"),
-            "{r}"
-        );
+        let without_banner = log.replace("** TEST SUCCEEDED **\n", "");
+        for (out, err) in [
+            (log, ""),
+            ("** TEST SUCCEEDED **\n", without_banner.as_str()),
+            (&log.replace("TEST SUCC", "TEST EXECUTE SUCC"), ""),
+        ] {
+            let (r, _) = sniff(out, err, 0).unwrap();
+            assert!(
+                r.contains("failed: 0") && r.contains("passed on retry"),
+                "{r}"
+            );
+        }
     }
 }
