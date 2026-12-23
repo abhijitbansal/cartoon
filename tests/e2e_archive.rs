@@ -204,3 +204,52 @@ fn back_to_back_runs_keep_every_raw_log() {
         .count();
     assert_eq!(n, 3);
 }
+
+/// One byte that is not UTF-8 must not make the archived log unsearchable.
+#[test]
+fn logs_grep_searches_a_log_with_invalid_utf8() {
+    let tmp = tempfile::tempdir().unwrap();
+    cartoon()
+        .env("XDG_STATE_HOME", tmp.path())
+        .args([
+            "sh",
+            "-c",
+            r"seq 1 50; printf 'bad \377 byte\nFATAL: boom\n'",
+        ])
+        .assert()
+        .success();
+    cartoon()
+        .env("XDG_STATE_HOME", tmp.path())
+        .args(["logs", "grep", "FATAL", "--last"])
+        .assert()
+        .success()
+        .stdout(contains("FATAL: boom"));
+    cartoon()
+        .env("XDG_STATE_HOME", tmp.path())
+        .args(["logs", "--last", "--stdout"])
+        .assert()
+        .success()
+        .stdout(contains("FATAL: boom"));
+}
+
+/// A log that can't be read is an error, not "no matches".
+#[test]
+fn logs_grep_fails_when_a_log_is_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    cartoon()
+        .env("XDG_STATE_HOME", tmp.path())
+        .args(["sh", "-c", "seq 1 50"])
+        .assert()
+        .success();
+    let runs = tmp.path().join("cartoon/runs");
+    let run = std::fs::read_dir(&runs).unwrap().next().unwrap().unwrap();
+    std::fs::remove_file(run.path().join("stdout.log")).unwrap();
+    let assert = cartoon()
+        .env("XDG_STATE_HOME", tmp.path())
+        .args(["logs", "grep", "FATAL", "--last"])
+        .assert()
+        .failure()
+        .stderr(contains("stdout.log"));
+    let out = String::from_utf8_lossy(&assert.get_output().stdout).into_owned();
+    assert!(!out.contains("no matches"), "{out}");
+}

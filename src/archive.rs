@@ -262,14 +262,16 @@ pub fn load_at(root: &Path, id: &str) -> Result<(RunMeta, String, String)> {
             .with_context(|| format!("no archived run {id} — try `cartoon logs`"))?,
     )
     .with_context(|| format!("corrupt meta for run {id}"))?;
-    let read_stream = |name: &str| -> String {
-        std::fs::read_to_string(dir.join(name)).unwrap_or_else(|_| {
-            eprintln!("cartoon: archived {name} missing for run {id}");
-            String::new()
-        })
+    // The logs hold the child's original bytes, which need not be UTF-8:
+    // decode lossily. A log that can't be read is an error; as an empty
+    // string it would read as "nothing in the log".
+    let read_stream = |name: &str| -> Result<String> {
+        let bytes = std::fs::read(dir.join(name))
+            .with_context(|| format!("cannot read archived {name} for run {id}"))?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
     };
-    let stdout = read_stream("stdout.log");
-    let stderr = read_stream("stderr.log");
+    let stdout = read_stream("stdout.log")?;
+    let stderr = read_stream("stderr.log")?;
     Ok((meta, stdout, stderr))
 }
 
