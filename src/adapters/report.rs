@@ -126,11 +126,14 @@ fn report_value(report: &TestReport, trace_lines: usize) -> Value {
 /// same test name in two files) never overwrite each other's trace: a
 /// duplicated id becomes `id@loc`, and a still-duplicated key gets `#N`.
 fn trace_keys(failures: &[Failure]) -> Vec<String> {
-    let count = |id: &str| failures.iter().filter(|f| f.id == id).count();
+    let mut count = std::collections::HashMap::<&str, usize>::new();
+    for f in failures {
+        *count.entry(&f.id).or_default() += 1;
+    }
     let mut keys: Vec<String> = failures
         .iter()
         .map(|f| {
-            if count(&f.id) > 1 && !f.loc.is_empty() {
+            if count[f.id.as_str()] > 1 && !f.loc.is_empty() {
                 format!("{}@{}", f.id, f.loc)
             } else {
                 f.id.clone()
