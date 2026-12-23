@@ -332,12 +332,15 @@ fn case_regex() -> &'static Regex {
     )
 }
 
-/// Every XCTest case in one stream, in the order first seen.
+/// Every XCTest case in one stream, in the order first seen. A test that
+/// starts again while its last start has no result gets a second entry: that
+/// start crashed, or two destinations run it at once.
 pub fn cases(text: &str) -> Vec<Case> {
     let text = crate::ladder::strip_ansi(text);
     let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
     let mut out: Vec<Case> = Vec::new();
-    let mut positions: HashMap<String, usize> = HashMap::new();
+    let mut latest: HashMap<String, usize> = HashMap::new();
+    let mut open: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, line) in lines.iter().enumerate() {
         let Some(c) = case_regex().captures(line) else {
             continue;
@@ -347,7 +350,20 @@ pub fn cases(text: &str) -> Vec<Case> {
             (_, _, Some(t)) => t.as_str().to_string(),
             _ => continue,
         };
-        let at = *positions.entry(test).or_insert_with_key(|test| {
+        let running = open.entry(test.clone()).or_default();
+        let outcome = match &c["what"] {
+            "passed" => Some(Outcome::Passed),
+            "failed" => Some(Outcome::Failed),
+            "skipped" => Some(Outcome::Skipped),
+            _ => None,
+        };
+        // A result closes the oldest start that did not print a fatal error.
+        let closes = outcome.filter(|_| !running.is_empty()).map(|_| {
+            let crashed = |&k: &usize| out[k].output.iter().any(|l| is_fatal_line(l));
+            running.remove(running.iter().position(|k| !crashed(k)).unwrap_or(0))
+        });
+        let known = latest.get(&test).copied().filter(|_| running.is_empty());
+        let at = closes.or(known).unwrap_or_else(|| {
             out.push(Case {
                 test: test.clone(),
                 outcome: None,
@@ -355,12 +371,12 @@ pub fn cases(text: &str) -> Vec<Case> {
             });
             out.len() - 1
         });
-        match &c["what"] {
-            "passed" => out[at].outcome = Some(Outcome::Passed),
-            "failed" => out[at].outcome = Some(Outcome::Failed),
-            "skipped" => out[at].outcome = Some(Outcome::Skipped),
-            _ => {
-                out[at].outcome = None;
+        latest.insert(test, at);
+        out[at].outcome = outcome;
+        match outcome {
+            Some(_) => {}
+            None => {
+                running.push(at);
                 out[at].output = lines[i + 1..]
                     .iter()
                     .take_while(|l| !is_runner_line(l) || failure_regex().is_match(l))

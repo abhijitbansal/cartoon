@@ -865,7 +865,8 @@ fn add_xctest_crashes(report: &mut TestReport, cases: &[Case], signals: &[Signal
     }
     unfinished.iter().for_each(|c| add(&c.test, None, false));
     let mut outputs: HashMap<&str, &[String]> = HashMap::new();
-    for case in cases {
+    // The start that never finished holds the crash text.
+    for case in unfinished.iter().copied().chain(cases) {
         outputs.entry(&case.test).or_insert(&case.output);
     }
     let mut rows = TestIndex::new(report.failures.iter().map(|f| f.id.as_str()));
@@ -913,21 +914,17 @@ pub fn swift_testing_events(text: &str) -> Vec<(String, String)> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
-            r"(?m)^\S+ +Test (?P<name>.+?)(?: with \d+ test cases)? (?P<what>started|passed|failed|skipped)\b",
+            // The name whole, so a word like "failed" in it is not a result.
+            r#"(?m)^\S+ +Test (?P<name>".+?"|`.+?`\(\S*\)|[^\s"`(]+\([^()\s]*\))(?: with \d+ test cases?)? (?:(?P<ran>passed|failed) after |(?P<what>started|skipped)\b)"#,
         )
         .unwrap()
     });
     re.captures_iter(&crate::ladder::strip_ansi(text))
-        .filter(|c| {
-            let name = &c["name"];
-            // Issue lines (`… recorded an issue …: Expectation failed`) and
-            // the run's own lines are not a test's result.
-            !name.starts_with("case passing")
-                && name != "run"
-                && !name.starts_with("run with ")
-                && !name.contains(" recorded an issue")
+        .filter(|c| !c["name"].contains(" recorded a"))
+        .filter_map(|c| {
+            let what = c.name("ran").or_else(|| c.name("what"))?;
+            Some((c["name"].to_string(), what.as_str().to_string()))
         })
-        .map(|c| (c["name"].to_string(), c["what"].to_string()))
         .collect()
 }
 
