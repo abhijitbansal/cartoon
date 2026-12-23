@@ -331,9 +331,13 @@ fn is_short_frame_header(t: &str) -> bool {
     )
 }
 
-/// Is this stack-frame line inside a framework or installed package? Paths
-/// under the working directory (`dirs`) are made relative first, so where
-/// the user keeps their project never counts.
+/// Is this stack-frame line inside a framework or installed package?
+pub(super) fn is_noise_frame(line: &str) -> bool {
+    is_noise_frame_in(line, cwd_prefixes())
+}
+
+/// Paths under the working directory (`dirs`) are made relative first, so
+/// where the user keeps their project never counts.
 fn is_noise_frame_in(line: &str, dirs: &[String]) -> bool {
     let rel = relativize_with(line, dirs);
     rel.split(['/', '\\', ' ', '(', '"'])

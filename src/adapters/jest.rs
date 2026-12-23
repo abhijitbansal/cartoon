@@ -4,6 +4,7 @@ use crate::runner::Captured;
 use anyhow::{Context, Result};
 use regex::Regex;
 use serde::Deserialize;
+use std::cell::Cell;
 use std::sync::OnceLock;
 
 pub struct Jest;
@@ -165,6 +166,43 @@ pub fn parse_json_with(
     runner: &'static str,
     consoles: &[ConsoleEntry],
 ) -> Result<TestReport> {
+    parse_json_detailed(stdout, runner, consoles, &[])
+}
+
+/// One error as the runner's human report shows it, for what the JSON
+/// `failureMessages` leave out (vitest: the assertion diff and the causes).
+pub struct ErrorDetail {
+    /// File as the runner printed it (usually cwd-relative).
+    pub file: String,
+    /// `describe > name` path; empty for an error of the file itself.
+    pub test: String,
+    /// Message lines then the diff, blank lines dropped.
+    pub head: Vec<String>,
+    /// `at` frames of the error itself.
+    pub frames: Vec<String>,
+    /// `Caused by:` chains and serialized error properties.
+    pub causes: Vec<String>,
+    /// Set once a test of the JSON report claims it.
+    pub claimed: Cell<bool>,
+}
+
+impl ErrorDetail {
+    /// Everything it says, for an error the JSON report has no message for.
+    pub fn lines(&self) -> impl Iterator<Item = String> + '_ {
+        self.head
+            .iter()
+            .chain(&self.frames)
+            .chain(&self.causes)
+            .cloned()
+    }
+}
+
+pub fn parse_json_detailed(
+    stdout: &str,
+    runner: &'static str,
+    consoles: &[ConsoleEntry],
+    details: &[ErrorDetail],
+) -> Result<TestReport> {
     let json_value =
         crate::fallback::detect_json(stdout).context("no JSON document in jest output")?;
     let root: JestRoot = serde_json::from_value(json_value).context("jest JSON shape mismatch")?;
@@ -185,14 +223,13 @@ pub fn parse_json_with(
                 continue;
             }
             any_failed = true;
-            let raw = a.failure_messages.join("\n");
-            let clean = strip_ansi(&raw);
-            let msg = clean.lines().next().unwrap_or("").to_string();
+            let first = a.failure_messages.first().map_or("", String::as_str);
+            let msg = strip_ansi(first).lines().next().unwrap_or("").to_string();
             let loc = match &a.location {
                 Some(l) => format!("{}:{}", file.name, l.line),
                 None => file.name.clone(),
             };
-            let mut trace = trim_trace(&clean);
+            let mut trace = error_trace(file, a, details);
             // The first line is `msg`: don't print it twice.
             if trace.first() == Some(&msg) {
                 trace.remove(0);
@@ -249,6 +286,65 @@ pub fn parse_json_with(
     })
 }
 
+/// Trace of one failed test. Each `failureMessages` entry is one error (the
+/// test's, a hook's, a later `expect.soft`): trimmed on its own, with the
+/// diff and causes of its matching `ErrorDetail`.
+fn error_trace(file: &JestFile, a: &JestAssert, details: &[ErrorDetail]) -> Vec<String> {
+    let test = a.full_name.replace(" > ", " ");
+    let mine: Vec<&ErrorDetail> = details
+        .iter()
+        .filter(|d| same_file(&file.name, &d.file) && d.test.replace(" > ", " ") == test)
+        .collect();
+    let mut out = Vec::new();
+    let mut firsts: Vec<String> = Vec::new();
+    for entry in &a.failure_messages {
+        let clean = strip_ansi(entry);
+        let message: Vec<&str> = clean
+            .lines()
+            .map(str::trim)
+            .take_while(|l| !l.starts_with("at "))
+            .filter(|l| !l.is_empty())
+            .collect();
+        let first = message.first().copied().unwrap_or("");
+        let mut trace = trim_trace(&clean);
+        let same = |d: &&&ErrorDetail| d.head.first().is_some_and(|h| h.trim() == first);
+        // Two errors may open with the same line: take them in order.
+        let detail = mine
+            .iter()
+            .find(|d| !d.claimed.get() && same(d))
+            .or_else(|| mine.iter().find(same));
+        if let Some(d) = detail {
+            d.claimed.set(true);
+            let shared = d
+                .head
+                .iter()
+                .zip(&message)
+                .take_while(|(h, m)| h.trim() == **m)
+                .count();
+            // The diff goes between the message and its frames.
+            let at = trace
+                .iter()
+                .position(|l| l.starts_with("at "))
+                .unwrap_or(trace.len());
+            trace.splice(at..at, d.head[shared..].iter().cloned());
+            trace.extend(d.causes.iter().cloned());
+        }
+        firsts.push(first.to_string());
+        out.extend(trace);
+    }
+    // An error printed for this test that no entry matched stays visible.
+    for d in mine {
+        let known = d
+            .head
+            .first()
+            .is_some_and(|h| firsts.iter().any(|f| f == h.trim()));
+        if !d.claimed.replace(true) && !known {
+            out.extend(d.lines());
+        }
+    }
+    out
+}
+
 fn suite_failure(file: &JestFile) -> Failure {
     let clean = strip_ansi(&file.message);
     // jest leads with `● Test suite failed to run`; the first line after
@@ -273,7 +369,7 @@ fn suite_failure(file: &JestFile) -> Failure {
 
 /// True when the runner-printed `printed` path names the JSON `name`
 /// (absolute) file.
-fn same_file(name: &str, printed: &str) -> bool {
+pub fn same_file(name: &str, printed: &str) -> bool {
     name == printed || name.ends_with(&format!("/{}", printed.trim_start_matches("./")))
 }
 
@@ -439,6 +535,25 @@ mod tests {
             super::super::AdapterReport::Tests(r) => r,
             _ => panic!("expected a test report"),
         }
+    }
+
+    /// Hand-written after jest 30's `failureMessages` (jest is not installed
+    /// here): an afterEach error and an `Error.cause` behind jest's own
+    /// frames, in a project directory named `jest-app`.
+    #[test]
+    fn every_error_message_and_user_frame_survives() {
+        let r = parse_json(&fixture("multi-error.json")).unwrap();
+        let out = crate::adapters::report::render(&r, 20);
+        for want in [
+            "cleanup failed: temp dir locked",
+            "ECONNREFUSED 127.0.0.1:5432",
+            "a.test.js:3:51",
+            "a.test.js:2:58",
+            "a.test.js:4:58",
+        ] {
+            assert!(out.contains(want), "missing {want}; got:\n{out}");
+        }
+        assert!(!out.contains("node_modules"), "got:\n{out}");
     }
 
     #[test]
