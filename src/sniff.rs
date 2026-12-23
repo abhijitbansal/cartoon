@@ -11,8 +11,21 @@ use crate::adapters::report::{Failure, TestReport};
 use regex::Regex;
 use std::sync::OnceLock;
 
+const FAILED_BANNERS: &[&str] = &[
+    "** BUILD FAILED **",
+    "** ARCHIVE FAILED **",
+    "** TEST FAILED **",
+];
+
 /// Rendered TOON plus a mode label for stats, or None when nothing matched.
 pub fn sniff(stdout: &str, stderr: &str, exit: i32) -> Option<(String, &'static str)> {
+    // A pipe (`xcodebuild … | tee`) or `ingest` loses the exit code; the
+    // tool's own verdict stands in for it.
+    let says_failed = |t: &str| FAILED_BANNERS.iter().any(|b| t.contains(b));
+    let exit = match exit {
+        0 if says_failed(stdout) || says_failed(stderr) => 1,
+        code => code,
+    };
     if let Some(r) = sniff_xctest(stdout, stderr).filter(|r| explains_exit(r, exit)) {
         return Some((crate::adapters::report::render(&r, 20), "sniff-xctest"));
     }
@@ -71,134 +84,124 @@ fn re(cell: &'static OnceLock<Regex>, pat: &str) -> &'static Regex {
 }
 
 /// XCTest's text protocol: `Test Case '-[Suite test]' passed|failed|skipped
-/// (…)`, `path:line: error: -[Suite test] : msg`, and the final
-/// `Executed N tests, with M failures … in T seconds` line.
-/// Swift Testing results in the same log (Xcode runs both) are added.
+/// (…)` (`'Suite.test'` on Linux), `path:line: error: -[Suite test] : msg`,
+/// and `Executed N tests, with M failures … in T seconds` lines. Swift
+/// Testing results and crashes in the same log are added. Both streams are
+/// read: the two frameworks need not share one.
 fn sniff_xctest(stdout: &str, stderr: &str) -> Option<TestReport> {
     static EXECUTED: OnceLock<Regex> = OnceLock::new();
     static CASE: OnceLock<Regex> = OnceLock::new();
-    static ERR: OnceLock<Regex> = OnceLock::new();
     let executed = re(
         &EXECUTED,
-        r"Executed (\d+) tests?, with (\d+) failures? \(\d+ unexpected\) in ([0-9.]+) \(",
+        r"Executed (?P<total>\d+) tests?, with (?:\d+ tests? skipped and )?(?P<failed>\d+) failures? \(\d+ unexpected\) in (?P<secs>[0-9.]+) \(",
     );
     let case = re(
         &CASE,
-        r"Test Case '-\[(\S+) (\S+)\]' (passed|failed|skipped)",
+        r"Test Case '(?:-\[(?P<suite>\S+) (?P<test>\S+)\]|(?P<name>[\w.]+\.\w+))' (?P<what>passed|failed|skipped)",
     );
-    let err = re(
-        &ERR,
-        r"^(?P<loc>\S+:\d+): error: -\[(?P<suite>\S+) (?P<test>\S+)\] : (?P<msg>.*)$",
-    );
-    let text = if stdout.contains("Executed ") {
-        stdout
-    } else {
-        stderr
-    };
-    let summary = executed.captures_iter(text).last()?;
-    let total: u64 = summary[1].parse().ok()?;
-    let failed_reported: u64 = summary[2].parse().ok()?;
-    let duration_s: f64 = summary[3].parse().unwrap_or(0.0);
+    let text = format!("{stdout}\n{stderr}");
+    let mut summary = None;
+    // Nested suites and several bundles print a line each; the widest one
+    // covers the most tests.
+    let mut total = 0u64;
+    let mut assertions_failed = 0u64;
+    for c in executed.captures_iter(&text) {
+        total = total.max(c["total"].parse().ok()?);
+        assertions_failed = assertions_failed.max(c["failed"].parse().ok()?);
+        summary = c["secs"].parse::<f64>().ok();
+    }
+    let duration_s = summary?;
 
-    let mut passed = 0u64;
-    let mut failed = 0u64;
-    let mut skipped = 0u64;
+    let (mut passed, mut failed, mut skipped) = (0u64, 0u64, 0u64);
     let mut failures: Vec<Failure> = Vec::new();
-    for c in case.captures_iter(text) {
-        match &c[3] {
+    let mut seen = std::collections::HashSet::new();
+    for c in case.captures_iter(&text) {
+        match &c["what"] {
             "passed" => passed += 1,
             "skipped" => skipped += 1,
             _ => {
                 failed += 1;
-                failures.push(Failure {
-                    id: format!("{}/{}", &c[1], &c[2]),
-                    loc: String::new(),
-                    msg: String::new(),
-                    trace: Vec::new(),
-                });
-            }
-        }
-    }
-    for line in text.lines() {
-        if let Some(c) = err.captures(line.trim_end()) {
-            let id = format!("{}/{}", &c["suite"], &c["test"]);
-            if let Some(f) = failures.iter_mut().find(|f| f.id == id) {
-                if f.loc.is_empty() {
-                    f.loc = c["loc"].to_string();
-                    f.msg = c["msg"].to_string();
-                } else {
-                    f.trace.push(format!("{}: {}", &c["loc"], &c["msg"]));
+                let id = match c.name("name") {
+                    Some(n) => n.as_str().to_string(),
+                    None => format!("{}/{}", &c["suite"], &c["test"]),
+                };
+                if seen.insert(id.clone()) {
+                    failures.push(Failure {
+                        id,
+                        loc: String::new(),
+                        msg: String::new(),
+                        trace: Vec::new(),
+                    });
                 }
             }
         }
     }
-    // The summary line is authoritative for counts; per-case lines fill in
-    // detail (nested suites print several "Executed" lines — we took the last).
-    // With several test bundles the last line covers only its own, so the
-    // case lines win when they add up to more.
-    let failed = failed.max(failed_reported);
+    // The summary counts failed assertions, not failed tests, so the case
+    // lines give the number. Without them there is no test to name.
+    if assertions_failed > 0 && failures.is_empty() {
+        return None;
+    }
+    crate::adapters::xctest_log::fill_from_log(&mut failures, &text);
     let total = total.max(passed + failed + skipped);
-    let passed = if passed + failed + skipped == total {
-        passed
-    } else {
-        total.saturating_sub(failed + skipped)
-    };
-    let swift = sniff_swift_testing(text);
-    failures.extend(swift.failures);
-    Some(TestReport {
+    let mut report = TestReport {
         runner: "xcodebuild-test",
-        total: total + swift.total,
-        passed: passed + swift.total.saturating_sub(swift.failed),
-        failed: failed + swift.failed,
+        total,
+        passed: total - failed - skipped,
+        failed,
         skipped,
         duration_s,
         failures,
-    })
+    };
+    add_crash_rows(&mut report, &[stdout, stderr], passed);
+    add_swift_testing(&mut report, &text);
+    Some(report)
 }
 
-#[derive(Default)]
-struct SwiftTesting {
-    total: u64,
-    failed: u64,
-    failures: Vec<Failure>,
+/// Add a row per crashed test. A test that started and never finished is in
+/// the summary's total but has no result line, so it must not be counted as
+/// passed as well.
+fn add_crash_rows(report: &mut TestReport, streams: &[&str], passed: u64) {
+    let (total, failed) = (report.total, report.failed);
+    crate::adapters::swift_test::add_crashes(report, streams);
+    let added = report.failed - failed;
+    let unexplained = report.passed.saturating_sub(passed).min(added);
+    report.passed -= unexplained;
+    report.total = total + added - unexplained;
 }
 
-/// Swift Testing's lines: `✘ Test name() recorded an issue at F.swift:L:C:
-/// msg` (one row per issue, so nothing is lost when a test records several)
-/// and `✘ Test run with N tests …`.
-fn sniff_swift_testing(text: &str) -> SwiftTesting {
-    static ISSUE: OnceLock<Regex> = OnceLock::new();
+/// Add Swift Testing's results: one row per `recorded an issue` line, so
+/// nothing is lost when a test records several.
+fn add_swift_testing(report: &mut TestReport, text: &str) {
     static RUN: OnceLock<Regex> = OnceLock::new();
-    let issue = re(
-        &ISSUE,
-        r"Test (?P<id>.+?) recorded an issue(?: with (?P<args>.+?))? at (?P<loc>\S+:\d+:\d+): (?P<msg>.*)$",
-    );
     let run = re(
         &RUN,
         r"Test run with (\d+) tests?\b.* (?:passed|failed) after",
     );
-    let mut out = SwiftTesting::default();
-    let mut failed_ids = std::collections::BTreeSet::new();
-    for line in text.lines().map(str::trim_end) {
-        if let Some(c) = issue.captures(line) {
-            failed_ids.insert(c["id"].to_string());
-            let msg = match c.name("args") {
-                Some(a) => format!("[{}] {}", a.as_str(), &c["msg"]),
-                None => c["msg"].to_string(),
-            };
-            out.failures.push(Failure {
-                id: c["id"].to_string(),
-                loc: c["loc"].to_string(),
-                msg,
-                trace: Vec::new(),
-            });
-        } else if let Some(c) = run.captures(line) {
-            out.total += c[1].parse::<u64>().unwrap_or(0);
-        }
+    let mut names = std::collections::HashSet::new();
+    for issue in crate::adapters::xctest_log::issues(text) {
+        report.failures.push(Failure {
+            msg: match &issue.args {
+                Some(args) => format!("({args}) {}", issue.msg),
+                None => issue.msg,
+            },
+            loc: issue.loc,
+            trace: issue.details,
+            id: issue.name.clone(),
+        });
+        names.insert(issue.name);
     }
-    out.failed = failed_ids.len() as u64;
-    out.total = out.total.max(out.failed);
-    out
+    let events = crate::adapters::swift_test::swift_testing_events(text);
+    let count = |what: &str| events.iter().filter(|(_, w)| w == what).count() as u64;
+    // Tests in different suites can share a name, so result lines count.
+    let failed = count("failed").max(names.len() as u64);
+    let in_summary: u64 = run
+        .captures_iter(text)
+        .filter_map(|c| c[1].parse::<u64>().ok())
+        .sum();
+    let total = in_summary.max(count("passed") + failed);
+    report.total += total;
+    report.failed += failed;
+    report.passed += total - failed;
 }
 
 /// JUnit/xUnit XML printed straight to stdout.
@@ -288,7 +291,8 @@ mod tests {
     fn failed_build_whose_only_diagnostic_is_a_warning_is_left_to_the_ladder() {
         let log = "/d/App/A.swift:3:5: warning: 'NavigationView' was deprecated\nUndefined symbols for architecture arm64:\n  \"_missingSymbol\", referenced from:\nld: symbol(s) not found for architecture arm64\nclang: error: linker command failed with exit code 1\n** BUILD FAILED **\n";
         assert!(sniff(log, "", 65).is_none());
-        assert!(sniff(log, "", 0).is_some());
+        // Piped through `tee`, or read by `ingest`: the exit code is 0.
+        assert!(sniff(log, "", 0).is_none());
     }
 
     #[test]
@@ -321,5 +325,66 @@ mod tests {
         assert!(out.contains("total: 8"), "{out}");
         assert!(out.contains("failed: 1"), "{out}");
         assert!(out.contains("passed: 7"), "{out}");
+    }
+
+    #[test]
+    fn swift_testing_and_xctest_failures_on_different_streams_are_both_reported() {
+        let out = "\u{2718} Test signsIn() recorded an issue at Login.swift:44:9: Expectation failed: SWIFTMSG\n\u{21b3} the token was STALE\n\u{2718} Test signsIn() failed after 0.001 seconds with 1 issue.\n\u{2718} Test net() recorded an issue: Caught error: NOLOC\n\u{2718} Test net() failed after 0.001 seconds with 1 issue.\n\u{2718} Test run with 9 tests in 1 suite failed after 0.002 seconds with 2 issues.\n";
+        let err = "Test Case '-[A.B bad]' started.\n/d/T.swift:9: error: -[A.B bad] : boom\nTest Case '-[A.B bad]' failed (0.002 seconds).\nExecuted 1 test, with 1 failure (0 unexpected) in 0.002 (0.003) seconds\n";
+        let (r, _) = sniff(out, err, 1).unwrap();
+        for want in [
+            "SWIFTMSG",
+            "STALE",
+            "NOLOC",
+            "boom",
+            "T.swift:9",
+            "total: 10",
+            "failed: 3",
+        ] {
+            assert!(r.contains(want), "{want}: {r}");
+        }
+    }
+
+    #[test]
+    fn a_crash_is_reported_with_its_reason() {
+        let out = include_str!("../tests/fixtures/swift-test/crash-index.stdout");
+        let err = include_str!("../tests/fixtures/swift-test/crash-index.stderr");
+        let (r, _) = sniff(out, err, 1).unwrap();
+        assert!(r.contains("Index out of range"), "{r}");
+        assert!(r.contains("testCrash"), "{r}");
+    }
+
+    #[test]
+    fn linux_xctest_failures_keep_name_and_message() {
+        let log = "Test Case 'B.good' passed (0.001 seconds)\n/d/T.swift:9: error: B.bad : XCTAssertTrue failed - LINUXMSG\nTest Case 'B.bad' failed (0.002 seconds)\nExecuted 2 tests, with 1 failure (0 unexpected) in 0.003 (0.003) seconds\n";
+        let (r, _) = sniff(log, "", 1).unwrap();
+        assert!(r.contains("B.bad") && r.contains("LINUXMSG"), "{r}");
+    }
+
+    #[test]
+    fn several_failed_assertions_count_as_one_failed_test() {
+        let mut log = xctest_log(20);
+        for n in 1..=3 {
+            log.push_str(&format!("/d/T.swift:{n}: error: -[A.B multi] : m{n}\n"));
+        }
+        log.push_str("Test Case '-[A.B multi]' failed (0.002 seconds).\nExecuted 21 tests, with 1 test skipped and 3 failures (0 unexpected) in 0.04 (0.05) seconds\n");
+        let (r, _) = sniff(&log, "", 65).unwrap();
+        for want in ["total: 21", "passed: 20", "failed: 1", "m1", "m2", "m3"] {
+            assert!(r.contains(want), "{want}: {r}");
+        }
+    }
+
+    #[test]
+    fn same_named_swift_tests_in_two_suites_count_twice() {
+        let one = "\u{2718} Test load() recorded an issue at A.swift:4:9: Expectation failed: x\n\u{2718} Test load() failed after 0.001 seconds with 1 issue.\n";
+        let log = format!("{}{one}{}\u{2718} Test run with 4 tests in 2 suites failed after 0.002 seconds with 2 issues.\n", xctest_log(3), one.replace("A.swift", "B.swift"));
+        let (r, _) = sniff(&log, "", 1).unwrap();
+        assert!(r.contains("failed: 2") && r.contains("passed: 5"), "{r}");
+    }
+
+    #[test]
+    fn a_failure_count_without_failure_details_is_left_to_the_ladder() {
+        let log = "Executed 9 tests, with 2 failures (0 unexpected) in 0.04 (0.05) seconds\n";
+        assert!(sniff(log, "", 65).is_none());
     }
 }

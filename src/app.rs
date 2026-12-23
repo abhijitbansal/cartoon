@@ -135,7 +135,11 @@ fn harvest_junit(
     let reports: Vec<_> = fresh
         .iter()
         .filter_map(|f| {
-            let xml = std::fs::read_to_string(f).ok()?;
+            // A stray byte in captured output must not hide a results file.
+            let xml = std::fs::read(f)
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .map_err(|e| eprintln!("cartoon: skipping {}: {e}", f.display()))
+                .ok()?;
             adapters::pytest::parse_junit_named(&xml, runner)
                 .map_err(|e| eprintln!("cartoon: skipping {}: {e}", f.display()))
                 .ok()

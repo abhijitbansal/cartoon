@@ -202,6 +202,18 @@ fn add_from_log(report: &mut TestReport, captured: &Captured, evidence: &Evidenc
     add_swift_testing_crash(report, &streams, &signals, evidence.truncated);
 }
 
+/// Crash rows from a log alone (no result files): tests that started and
+/// never finished, and a Swift Testing process that died.
+pub fn add_crashes(report: &mut TestReport, streams: &[&str]) {
+    let cases: Vec<Case> = streams
+        .iter()
+        .flat_map(|s| super::xctest_log::cases(s))
+        .collect();
+    let signals: Vec<Signal> = streams.iter().flat_map(|s| signals(s)).collect();
+    add_xctest_crashes(report, &cases, &signals);
+    add_swift_testing_crash(report, streams, &signals, false);
+}
+
 fn add_row(report: &mut TestReport, id: &str) -> usize {
     report.failed += 1;
     report.total += 1;
@@ -573,7 +585,7 @@ fn add_xctest_crashes(report: &mut TestReport, cases: &[Case], signals: &[Signal
 }
 
 /// `(test, started|passed|failed|skipped)` of each Swift Testing test line.
-fn swift_testing_events(text: &str) -> Vec<(String, String)> {
+pub fn swift_testing_events(text: &str) -> Vec<(String, String)> {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(
@@ -582,7 +594,15 @@ fn swift_testing_events(text: &str) -> Vec<(String, String)> {
         .unwrap()
     });
     re.captures_iter(&crate::ladder::strip_ansi(text))
-        .filter(|c| !c["name"].starts_with("case passing") && &c["name"] != "run")
+        .filter(|c| {
+            let name = &c["name"];
+            // Issue lines (`… recorded an issue …: Expectation failed`) and
+            // the run's own lines are not a test's result.
+            !name.starts_with("case passing")
+                && name != "run"
+                && !name.starts_with("run with ")
+                && !name.contains(" recorded an issue")
+        })
         .map(|c| (c["name"].to_string(), c["what"].to_string()))
         .collect()
 }

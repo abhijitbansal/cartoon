@@ -536,3 +536,20 @@ exit 65"#;
         .stdout(contains("failed: 1"))
         .stdout(contains("exit_code: 65"));
 }
+
+/// A JUnit file with a stray non-UTF-8 byte still counts.
+#[test]
+fn junit_file_with_invalid_utf8_is_not_skipped() {
+    let tmp = tempfile::tempdir().unwrap();
+    let xml = tmp.path().join("out.xml");
+    let script = format!(
+        r#"printf '<testsuite name="s" tests="1" failures="1"><testcase classname="c" name="BADTEST"><failure message="x \377 y"/></testcase></testsuite>' > '{}'; seq 1 400"#,
+        xml.display()
+    );
+    cartoon()
+        .env("XDG_STATE_HOME", tmp.path())
+        .args(["--junit", xml.to_str().unwrap(), "sh", "-c", &script])
+        .assert()
+        .success()
+        .stdout(contains("BADTEST"));
+}
