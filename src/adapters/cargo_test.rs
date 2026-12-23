@@ -706,17 +706,31 @@ fn align(runs: &[TestRun], segments: &[Segment]) -> Alignment {
     }
 }
 
-/// The line of a dead binary's output that says why.
-fn death_reason<'a>(output: &[&'a str]) -> Option<&'a str> {
+/// The line of a dead binary's output that says why. A panic of a test in
+/// `failed` only failed that test.
+fn death_reason<'a>(output: &[&'a str], failed: &HashSet<&str>) -> Option<&'a str> {
     const MARKERS: &[&str] = &[
         "overflowed its stack",
         "fatal runtime error",
         "panicked at ",
     ];
-    let at = output
+    let of_failed_test = |line: &str| {
+        line.strip_prefix("thread '")
+            .and_then(|rest| rest.rsplit_once("' "))
+            .is_some_and(|(name, _)| failed.contains(name))
+    };
+    output
         .iter()
-        .position(|l| MARKERS.iter().any(|m| l.contains(m)))?;
-    Some(output[at])
+        .copied()
+        .find(|l| MARKERS.iter().any(|m| l.contains(m)) && !of_failed_test(l))
+}
+
+/// The name libtest gives a test, from its `test <name> ... FAILED` line.
+fn test_name(line: &str) -> &str {
+    [" - should panic", " - compile fail", " - compile"]
+        .iter()
+        .find_map(|suffix| line.strip_suffix(suffix))
+        .unwrap_or(line)
 }
 
 /// The last `DEAD_TRACE_LINES` of `lines`, with a marker for the rest.
@@ -739,9 +753,9 @@ fn unexplained(id: String, msg: String, trace: Vec<String>) -> Failure {
     }
 }
 
-fn target_failure(spec: &str, output: &[&str], why: String) -> Failure {
+fn target_failure(spec: &str, output: &[&str], why: String, failed: &HashSet<&str>) -> Failure {
     let mut msg = why;
-    if let Some(reason) = death_reason(output) {
+    if let Some(reason) = death_reason(output, failed) {
         msg.push_str("; ");
         msg.push_str(reason);
     }
@@ -750,7 +764,12 @@ fn target_failure(spec: &str, output: &[&str], why: String) -> Failure {
 
 /// Failed targets whose stdout shows no result of their own. One that must
 /// have printed a `FAILED` result is already counted by it.
-fn unreported_targets(runs: &[TestRun], alignment: &Alignment, loose: &[&str]) -> Vec<Failure> {
+fn unreported_targets(
+    runs: &[TestRun],
+    segments: &[Segment],
+    alignment: &Alignment,
+    loose: &[&str],
+) -> Vec<Failure> {
     let mut out = Vec::new();
     // Silent targets that may or may not be the one without a result.
     let mut unsure: Vec<usize> = Vec::new();
@@ -766,12 +785,20 @@ fn unreported_targets(runs: &[TestRun], alignment: &Alignment, loose: &[&str]) -
                 } else {
                     "test target exited with"
                 };
-                out.push(target_failure(spec, &run.said(), format!("{why} {status}")));
+                // Tests its segment marked `FAILED` before it ended.
+                let failed: HashSet<&str> = segments
+                    .iter()
+                    .zip(&alignment.owner)
+                    .filter(|(_, owner)| **owner == Some(i))
+                    .flat_map(|(segment, _)| segment.failed.iter().map(|l| test_name(l)))
+                    .collect();
+                let why = format!("{why} {status}");
+                out.push(target_failure(spec, &run.said(), why, &failed));
             }
             None if printed.nothing && printed.failed_result => unsure.push(i),
             None if printed.nothing => {
                 let why = "test target failed with no result".to_string();
-                let mut failure = target_failure(spec, &run.said(), why);
+                let mut failure = target_failure(spec, &run.said(), why, &HashSet::new());
                 let printed: Vec<String> = loose.iter().map(|l| format!("stdout: {l}")).collect();
                 failure.trace.extend(tail(&printed));
                 out.push(failure);
@@ -816,10 +843,7 @@ fn lost_tests(
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for line in &segment.failed {
-        let name = [" - should panic", " - compile fail", " - compile"]
-            .iter()
-            .find_map(|suffix| line.strip_suffix(suffix))
-            .unwrap_or(line);
+        let name = test_name(line);
         if !seen.insert(name) {
             continue;
         }
@@ -878,7 +902,10 @@ fn failure_rows(stdout: &str, stderr: &str) -> (Vec<Failure>, u64) {
         // No block and no panic by name (a doctest panics on `main`): show
         // what the binary wrote to stderr.
         if let Some(run) = run {
-            let said = tail(&run.said());
+            // Labelled: the lines are the binary's, maybe not this test's.
+            let spec = run.spec.map(|s| format!("{s}: ")).unwrap_or_default();
+            let said: Vec<String> = run.said().iter().map(|l| format!("{spec}{l}")).collect();
+            let said = tail(&said);
             for failure in reported.iter_mut().filter(|f| f.trace.is_empty()) {
                 failure.trace.clone_from(&said);
             }
@@ -895,7 +922,7 @@ fn failure_rows(stdout: &str, stderr: &str) -> (Vec<Failure>, u64) {
         .chain(unfinished.flat_map(|s| s.lines.iter().copied()))
         .filter(|l| !l.trim().is_empty() && !is_test_line(l))
         .collect();
-    let mut dead = unreported_targets(&runs, &alignment, &loose);
+    let mut dead = unreported_targets(&runs, &segments, &alignment, &loose);
     dead.extend(lost);
     let count = dead.len() as u64;
     rows.extend(dead);
@@ -1662,7 +1689,7 @@ error: doctest failed, to rerun pass `--doc`
         let r = parse_test(&stdout, stderr);
         assert_eq!(ids(&r), ["src/lib.rs - f (line 1)", "--test own"]);
         let doc = &r.failures[0];
-        assert!(doc.trace.iter().any(|l| l == "DOCFAIL"), "{doc:?}");
+        assert!(doc.trace.iter().any(|l| l == "--doc: DOCFAIL"), "{doc:?}");
     }
 
     #[test]
@@ -1724,6 +1751,9 @@ error: test failed, to rerun pass `--test crash`
         assert_eq!(f.loc, "tests/crash.rs:2:5");
         assert!(f.msg.starts_with("ABAD"), "{}", f.msg);
         assert!(!f.msg.contains("never printed"), "{}", f.msg);
+        // `a_bad` failed like any test; it is not why the binary died.
+        let crash = failure(&r, "--test crash");
+        assert!(!crash.msg.contains("a_bad"), "{}", crash.msg);
     }
 
     #[test]
