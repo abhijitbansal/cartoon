@@ -771,6 +771,32 @@ mod tests {
     }
 
     #[test]
+    fn a_fully_placed_failing_run_keeps_stderr_consumed() {
+        for v in ["v3", "v5", "errors", "namesakes"] {
+            let prepared = Vitest.prepare(argv(&["vitest", "run"]));
+            std::fs::write(
+                prepared.artifact_path().unwrap(),
+                fixture(&format!("{v}-report.json")),
+            )
+            .unwrap();
+            let mut cap = captured("");
+            cap.status = std::process::Command::new("false").status().unwrap();
+            cap.stderr = fixture(&format!("{v}-stderr.txt"));
+            let out = Vitest.parse(&cap, &prepared).unwrap();
+            assert!(out.passthrough_stderr.is_none(), "{v}");
+        }
+    }
+
+    #[test]
+    fn a_leading_space_name_is_one_row_with_its_diff() {
+        let rows = traces_named(&namesakes_run(), " lead space");
+        assert_eq!(rows.len(), 2);
+        for t in rows {
+            assert!(t.contains("- 2\n+ 1"), "{t}");
+        }
+    }
+
+    #[test]
     fn test_output_never_fails_a_passing_run() {
         let json = r#"{"numTotalTests":1,"numPassedTests":1,"numFailedTests":0,"startTime":0,"success":true,"testResults":[{"name":"/p/a.test.js","status":"passed","message":"","assertionResults":[{"fullName":"t","status":"passed","failureMessages":[]}]}]}"#;
         let r = "\u{23af}\u{23af}\u{23af}";

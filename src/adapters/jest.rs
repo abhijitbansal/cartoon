@@ -336,6 +336,37 @@ fn name_key(name: &str) -> String {
     name.replace(" > ", " ").trim().to_string()
 }
 
+/// The report's paths under every suffix a runner could print for them. Many
+/// files share a base name and a run can have thousands, so looking one up
+/// must not try them all.
+struct Paths<'f> {
+    paths: Vec<&'f str>,
+    by_suffix: HashMap<&'f str, Vec<usize>>,
+}
+
+impl<'f> Paths<'f> {
+    fn new(paths: Vec<&'f str>) -> Self {
+        let mut by_suffix: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, &path) in paths.iter().enumerate() {
+            let tails = path.match_indices('/').map(|(at, _)| &path[at + 1..]);
+            for suffix in std::iter::once(path).chain(tails) {
+                by_suffix.entry(suffix).or_default().push(i);
+            }
+        }
+        Self { paths, by_suffix }
+    }
+
+    /// Indexes of the paths that `printed` names, in order.
+    fn named<'a>(&'a self, printed: &'a str) -> impl Iterator<Item = usize> + 'a {
+        self.by_suffix
+            .get(printed.trim_start_matches("./"))
+            .into_iter()
+            .flatten()
+            .copied()
+            .filter(move |&i| same_file(self.paths[i], printed))
+    }
+}
+
 /// `at fn (/dir/file.js:1:2)` → `file.js:1:2`.
 fn location(frame: &str) -> Option<&str> {
     let at = frame.strip_prefix("at ")?;
@@ -423,13 +454,12 @@ fn by_file<'d>(
         groups[group].0.push((file_at, assert_at));
     }
     // Thousands of blocks share a few printed paths.
+    let known = Paths::new(paths);
     let mut meant: HashMap<&str, Vec<usize>> = HashMap::new();
     for &d in blocks {
-        let matching = meant.entry(d.file.as_str()).or_insert_with(|| {
-            (0..paths.len())
-                .filter(|&i| same_file(paths[i], &d.file))
-                .collect()
-        });
+        let matching = meant
+            .entry(d.file.as_str())
+            .or_insert_with(|| known.named(&d.file).collect());
         match matching[..] {
             [] => {}
             [group] => groups[group].1.push(d),
@@ -492,7 +522,7 @@ fn match_namesakes<'d>(
             }
         }
     }
-    show_unmatched(asserts, &unmatched, out);
+    show_unmatched(asserts, &entries, &unmatched, out);
 }
 
 /// The only test of its name: every block is its own. Errors opening with
@@ -560,7 +590,12 @@ fn by_location<'e, 'd>(
 
 /// Blocks no one test can claim: spread over the namesakes that got none, so
 /// each stays within a trace budget, and say they may be another's.
-fn show_unmatched(asserts: &[(usize, usize)], blocks: &[&ErrorDetail], out: &mut Attribution) {
+fn show_unmatched(
+    asserts: &[(usize, usize)],
+    entries: &[Entry],
+    blocks: &[&ErrorDetail],
+    out: &mut Attribution,
+) {
     let mut seen = HashSet::new();
     let distinct: Vec<&&ErrorDetail> = blocks
         .iter()
@@ -569,7 +604,11 @@ fn show_unmatched(asserts: &[(usize, usize)], blocks: &[&ErrorDetail], out: &mut
     if distinct.is_empty() {
         return;
     }
-    let matched: HashSet<(usize, usize)> = out.entries.keys().map(|k| (k.0, k.1)).collect();
+    let matched: HashSet<(usize, usize)> = entries
+        .iter()
+        .filter(|e| out.entries.contains_key(&e.at))
+        .map(|e| (e.at.0, e.at.1))
+        .collect();
     let mut rows: Vec<(usize, usize)> = asserts
         .iter()
         .copied()
@@ -665,14 +704,12 @@ fn add_suite_blocks(
             }
         }
     }
+    let known = Paths::new(failed.iter().map(|&i| files[i].name.as_str()).collect());
     let row_of: HashMap<usize, usize> = suites.iter().copied().collect();
     let mut replaced: HashSet<usize> = HashSet::new();
     let mut added = 0;
     for d in blocks {
-        let mut of_file = failed
-            .iter()
-            .copied()
-            .filter(|&i| same_file(&files[i].name, &d.file));
+        let mut of_file = known.named(&d.file).map(|k| failed[k]);
         if d.test.is_empty() {
             let Some(first) = of_file.next() else {
                 continue;
@@ -773,17 +810,19 @@ fn console_index<'c>(
     for (i, c) in consoles.iter().enumerate() {
         printed.entry(c.file.as_str()).or_default().push(i);
     }
-    for (file_at, file) in files.iter().enumerate() {
-        let mut mine: Vec<usize> = printed
-            .iter()
-            .filter(|(path, _)| same_file(&file.name, path))
-            .flat_map(|(_, entries)| entries.iter().copied())
-            .collect();
-        // The order they were printed in.
-        mine.sort_unstable();
+    let known = Paths::new(files.iter().map(|f| f.name.as_str()).collect());
+    let mut of_file: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
+    for (path, entries) in &printed {
+        for file_at in known.named(path) {
+            of_file[file_at].extend(entries);
+        }
+    }
+    for (file_at, (file, mut mine)) in files.iter().zip(of_file).enumerate() {
         if mine.is_empty() {
             continue;
         }
+        // The order they were printed in.
+        mine.sort_unstable();
         let mut by_name: HashMap<&str, usize> = HashMap::new();
         let mut by_line: Vec<(u64, usize)> = Vec::new();
         for (i, a) in file.asserts.iter().enumerate() {
