@@ -872,7 +872,7 @@ fn paths_ok(toks: &[&str], root: Option<&Path>) -> bool {
         let bytes = t.as_bytes();
         t.char_indices()
             .filter(|(at, c)| {
-                *c == '/' && (*at == 0 || matches!(bytes[at - 1], b'=' | b':' | b',' | b' '))
+                *c == '/' && (*at == 0 || matches!(bytes[at - 1], b'=' | b':' | b',' | b' ' | b'@'))
             })
             .all(|(at, _)| {
                 let p = &t[at..];
@@ -2439,6 +2439,10 @@ mod tests {
             "uv run python -m pytest",
             "python3 -m pytest",
             "python3.12 -m unittest",
+            "cargo clippy --all-targets -- -D warnings",
+            "cargo clippy -- -Dwarnings -A clippy::all --deny=dead_code --no-deps",
+            "pnpm test --filter @scope/pkg",
+            "npm test -w @scope/pkg",
         ] {
             assert!(wrap_command(cmd).is_some(), "{cmd}");
         }
@@ -2461,6 +2465,16 @@ mod tests {
             "python -m pytest @args.txt",
             "mypy @args.txt",
             "npx tsc @args.txt",
+            "cargo test -- @/tmp/args.txt",
+            "npm test -- @scope/pkg",
+            "npm test -- -p plugin",
+            // rustc's own flags pick the linker and load code.
+            "cargo clippy -- @args.txt",
+            "uv run cargo clippy -- @/tmp/args.txt",
+            "cargo clippy -- --codegen linker=./x",
+            "cargo clippy -- --emit=link -D warnings",
+            "cargo clippy -- --extern a=sub/x.dylib",
+            "cargo clippy -- -D --sysroot=sub",
         ] {
             assert!(wrap_command(cmd).is_none(), "{cmd}");
         }

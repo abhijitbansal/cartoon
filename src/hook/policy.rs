@@ -559,6 +559,7 @@ pub(super) fn tool_args_ok(tool: &str, args: &[&str]) -> bool {
             !args.iter().any(|a| a.starts_with('+'))
                 && (args.first() != Some(&"nextest")
                     || matches!(args.get(1), Some(&"run" | &"r" | &"list")))
+                && (args.first() != Some(&"clippy") || clippy_rustc_args_ok(args))
         }
         // `make CC=/tmp/x` / `SHELL=` / `MAKE=` override the Makefile.
         "make" => !args.iter().any(|a| env_assignment_name(a).is_some()),
@@ -576,9 +577,15 @@ pub(super) fn tool_args_ok(tool: &str, args: &[&str]) -> bool {
         "mvn" | "mvnw" => args.iter().all(|a| a.starts_with('-') || !a.contains(':')),
         "dotnet" => dotnet_args_ok(args),
         "xcodebuild" => xcodebuild_args_ok(args),
+        // `-p` after `--` loads a plugin when the test script is pytest.
+        "npm" | "pnpm" | "yarn" | "bun" => !args
+            .iter()
+            .skip_while(|a| **a != "--")
+            .any(|a| a.starts_with("-p")),
         _ => true,
     };
-    let has_arg_file = ARG_FILE_TOOLS.contains(&tool) && args.iter().any(|a| a.starts_with('@'));
+    let has_arg_file = ARG_FILE_TOOLS.contains(&tool)
+        && (0..args.len()).any(|i| args[i].starts_with('@') && !is_package_filter(tool, args, i));
     special
         && !has_arg_file
         && targets_ok(tool, args)
@@ -587,6 +594,56 @@ pub(super) fn tool_args_ok(tool: &str, args: &[&str]) -> bool {
             .iter()
             .filter(|p| p.tools.contains(&tool))
             .all(|p| p.allows(args))
+}
+
+/// `cargo clippy -- <args>` hands `<args>` to rustc, whose flags choose the
+/// linker, load libraries and read `@file`. Only lint levels are let through.
+fn clippy_rustc_args_ok(args: &[&str]) -> bool {
+    const LEVELS: &[&str] = &["--deny", "--warn", "--allow", "--forbid"];
+    const SHORT_LEVELS: &[&str] = &["-D", "-W", "-A", "-F"];
+    let is_lint = |l: &str| {
+        !l.is_empty()
+            && !l.starts_with('-')
+            && l.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
+    };
+    let Some(at) = args.iter().position(|a| *a == "--") else {
+        return true;
+    };
+    let mut rest = args[at + 1..].iter();
+    while let Some(a) = rest.next() {
+        let ok = if LEVELS.contains(a) || SHORT_LEVELS.contains(a) {
+            rest.next().is_some_and(|l| is_lint(l))
+        } else if let Some((level, lint)) = a.split_once('=') {
+            LEVELS.contains(&level) && is_lint(lint)
+        } else {
+            *a == "--no-deps"
+                || SHORT_LEVELS
+                    .iter()
+                    .any(|s| a.strip_prefix(s).is_some_and(is_lint))
+        };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+
+/// `pnpm test --filter @scope/pkg`: `args[i]` names a workspace package, for
+/// the package manager itself and not for the test script behind `--`.
+fn is_package_filter(tool: &str, args: &[&str], i: usize) -> bool {
+    matches!(tool, "npm" | "pnpm" | "yarn" | "bun")
+        && i > 0
+        && matches!(args[i - 1], "--filter" | "-F" | "--workspace" | "-w")
+        && !args[..i].contains(&"--")
+        && args[i][1..].split_once('/').is_some_and(|(scope, name)| {
+            let plain = |s: &str| {
+                !s.is_empty()
+                    && s.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            };
+            plain(scope) && plain(name)
+        })
 }
 
 /// Every gradle task, mvn phase or make target in `args` passes
