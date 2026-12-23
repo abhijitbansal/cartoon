@@ -366,6 +366,11 @@ fn trim_trace_in(raw: &str, dirs: &[String]) -> Vec<String> {
         // pytest's `E ` lines are the exception itself: kept even when the
         // frame they follow is framework noise.
         let is_pytest_error = t.starts_with("E ");
+        // Source printed under a dropped python header goes with it, even a
+        // line that reads like a JavaScript frame.
+        if skip_below.is_some_and(|header| indent > header) && !is_pytest_error {
+            continue;
+        }
         if t.starts_with("at ") {
             // A JS frame is one line: dropping it drops nothing after it.
             if is_noise_frame_in(l, dirs) {
@@ -377,12 +382,8 @@ fn trim_trace_in(raw: &str, dirs: &[String]) -> Vec<String> {
             if skip_below.is_some() {
                 continue;
             }
-        } else if let Some(header) = skip_below {
-            if indent <= header {
-                skip_below = None;
-            } else if !is_pytest_error {
-                continue;
-            }
+        } else if skip_below.is_some_and(|header| indent <= header) {
+            skip_below = None;
         }
         // Python 3.11+ marks the failing expression with `~~~~^^^^` runs.
         let is_caret_line = t.chars().all(|c| c == '^' || c == '~' || c == ' ');
@@ -789,6 +790,12 @@ mod tests {
                 "at Object.<anonymous> (/proj/a.test.js:2:58)",
             ]
         );
+    }
+
+    #[test]
+    fn trim_trace_drops_an_at_line_inside_a_dropped_python_frame() {
+        let raw = "  File \"/v/site-packages/x.py\", line 1, in f\n    at = foo()\nValueError: bad";
+        assert_eq!(trim_trace(raw), vec!["ValueError: bad"]);
     }
 
     #[test]
