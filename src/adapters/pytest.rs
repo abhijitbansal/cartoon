@@ -266,10 +266,15 @@ fn parse_junit_with(xml: &str, runner: &'static str, stdout: &str) -> Result<Tes
         // pytest writes one element per failed subtest into the testcase,
         // then a `contains N failed subtests` total; each is its own row.
         // Other producers' testcases stay one row each.
+        let mut failed_subtests = None;
         if runner != "pytest" {
             fail_nodes.truncate(1);
         } else if fail_nodes.len() > 1 {
-            fail_nodes.retain(|n| !is_subtest_total(n.attribute("message").unwrap_or("")));
+            fail_nodes.retain(|n| {
+                let total = subtest_total(n.attribute("message").unwrap_or(""));
+                failed_subtests = failed_subtests.or(total);
+                total.is_none()
+            });
         }
         // `total` counts tests, as pytest does: a subtest is a row, not a
         // test, and a failed test's teardown error arrives as a second
@@ -286,12 +291,16 @@ fn parse_junit_with(xml: &str, runner: &'static str, stdout: &str) -> Result<Tes
             };
             let mut labels = labels_by_case.remove(&case.id()).unwrap_or_default();
             // Subtests report before their test, so labels go to the first
-            // `<failure>` elements. More labels than those: not these rows'.
+            // `<failure>` elements. More labels than those, or fewer than the
+            // failed subtests (a summary line that did not parse): pairing by
+            // position would name the wrong rows. With no total, the test
+            // itself failed too and takes one element.
             let failure_count = fail_nodes
                 .iter()
                 .filter(|n| n.has_tag_name("failure"))
                 .count();
-            if labels.len() > failure_count {
+            let subtests = failed_subtests.unwrap_or(failure_count.saturating_sub(1));
+            if labels.len() > failure_count || labels.len() < subtests {
                 labels.clear();
             }
             let mut labels = labels.into_iter();
@@ -366,11 +375,14 @@ fn failure_text(fail: roxmltree::Node, name: &str) -> (String, Vec<String>) {
     (msg, trace)
 }
 
-fn is_subtest_total(message: &str) -> bool {
+/// The N of pytest's `contains N failed subtests` element.
+fn subtest_total(message: &str) -> Option<usize> {
     static TOTAL: OnceLock<Regex> = OnceLock::new();
     TOTAL
-        .get_or_init(|| Regex::new(r"^contains \d+ failed subtests?$").unwrap())
-        .is_match(message)
+        .get_or_init(|| Regex::new(r"^contains (\d+) failed subtests?$").unwrap())
+        .captures(message)?[1]
+        .parse()
+        .ok()
 }
 
 /// A testcase's classes (`TestA.TestB`, empty for a module-level test).
@@ -841,6 +853,17 @@ mod tests {
         let case = r#"<testcase classname="t" name="test_x" file="t.py"><failure message="boom">E boom</failure></testcase>"#;
         let xml = format!("<testsuite>{case}{case}</testsuite>");
         let r = parse_junit_with(&xml, "pytest", "SUBFAILED(i=1) t.py::test_x - boom\n").unwrap();
+        let ids: Vec<&str> = r.failures.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["t.py::test_x", "t.py::test_x"]);
+    }
+
+    /// A subtest message with a newline splits its summary line, so only the
+    /// later label parses: it must not slide onto the first row.
+    #[test]
+    fn fewer_labels_than_failed_subtests_label_none() {
+        let xml = r#"<testsuite><testcase classname="t" name="test_x" file="t.py"><failure message="AssertionError: SB_NL">E one</failure><failure message="AssertionError: SB_PATH">E two</failure><failure message="contains 2 failed subtests">E total</failure></testcase></testsuite>"#;
+        let stdout = "SUBFAILED[nl\nmsg] t.py::test_x - AssertionError: SB_NL\nSUBFAILED(path='a/b.py') t.py::test_x - AssertionError: SB_PATH\n";
+        let r = parse_junit_with(xml, "pytest", stdout).unwrap();
         let ids: Vec<&str> = r.failures.iter().map(|f| f.id.as_str()).collect();
         assert_eq!(ids, ["t.py::test_x", "t.py::test_x"]);
     }
