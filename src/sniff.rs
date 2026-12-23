@@ -12,10 +12,29 @@ use regex::Regex;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
-/// `** BUILD FAILED **`, `** TEST EXECUTE FAILED **`, …
+/// The run's own verdict, for when a pipe or `ingest` lost the exit code:
+/// a `** … FAILED **` banner, else (unless xcodebuild says the tests
+/// succeeded, retries included) a failed suite or Swift Testing run, a dead
+/// test process, or a test that printed a fatal error and never finished.
 fn says_failed(text: &str) -> bool {
     static BANNER: OnceLock<Regex> = OnceLock::new();
-    re(&BANNER, r"\*\* [A-Z][A-Z ]* FAILED \*\*").is_match(text)
+    static VERDICT: OnceLock<Regex> = OnceLock::new();
+    let text = &crate::ladder::strip_ansi(text);
+    if re(&BANNER, r"\*\* [A-Z][A-Z ]* FAILED \*\*").is_match(text) {
+        return true;
+    }
+    if text.contains("** TEST SUCCEEDED **") {
+        return false;
+    }
+    let verdict = re(
+        &VERDICT,
+        r"(?m)^Test Suite '(?:All|Selected) tests' failed at |^\S+ +Test run with \d+ tests?\b.* failed after |^error: Process '.*' exited with unexpected signal code \d",
+    );
+    verdict.is_match(text)
+        || crate::adapters::xctest_log::cases(text).iter().any(|c| {
+            let printed = c.output.iter().map(String::as_str);
+            c.outcome.is_none() && !crate::adapters::xctest_log::fatal_lines(printed).is_empty()
+        })
 }
 
 /// Rendered TOON plus a mode label for stats, or None when nothing matched.
@@ -175,7 +194,7 @@ fn sniff_xctest(stdout: &str, stderr: &str, exit: i32) -> Option<TestReport> {
         duration_s,
         failures,
     };
-    if exit != 0 || assertions_failed > 0 {
+    if exit != 0 {
         add_crash_rows(&mut report, &streams, passed);
     }
     add_swift_testing(&mut report, counted, exit);
@@ -509,5 +528,42 @@ mod tests {
         );
         let (r, _) = sniff(&log, "", 0).unwrap();
         assert!(r.contains("failed: 0") && !r.contains("fake()"), "{r}");
+    }
+
+    #[test]
+    fn a_failed_run_whose_exit_code_was_lost_is_not_clean() {
+        let xct = xctest_log(3);
+        let crash = "\u{25c7} Test run started.\n\u{25c7} Test cr() started.\nT.swift:3: Fatal error: STCRASH\nerror: Process '/x/swiftpm-testing-helper --testing-library swift-testing' exited with unexpected signal code 5\n";
+        let named = "\u{2718} Test \"payment recorded after refund\" recorded an issue at P.swift:4:9: Expectation failed: PAYMSG\n\u{2718} Test \"payment recorded after refund\" failed after 0.001 seconds with 1 issue.\n\u{2718} Test run with 2 tests in 1 suite failed after 0.002 seconds with 1 issue.\n";
+        let suite = "\u{2718} Suite S recorded an issue at S.swift:4:9: Caught error: SUITEINIT\n\u{2718} Suite S failed after 0.001 seconds with 1 issue.\n\u{2718} Test run with 2 tests in 1 suite failed after 0.002 seconds with 1 issue.\n";
+        let xcrash = "Test Case '-[A.B cr]' started.\nT.swift:3: Fatal error: XCRASH\n";
+        for (log, want) in [
+            (crash, "STCRASH"),
+            (named, "PAYMSG"),
+            (suite, "SUITEINIT"),
+            (xcrash, "XCRASH"),
+        ] {
+            let (r, _) = sniff(&format!("{xct}{log}"), "", 0).unwrap();
+            assert!(r.contains(want) && r.contains("failed: 1"), "{want}: {r}");
+        }
+        let (r, _) = sniff(&format!("{xct}{named}"), "", 1).unwrap();
+        assert!(r.contains("total: 5") && r.contains("failed: 1"), "{r}");
+    }
+
+    #[test]
+    fn a_failed_run_followed_by_a_passing_one_is_not_a_retry() {
+        let log = "Test Case '-[A.B t]' started.\n/d/T.swift:9: error: -[A.B t] : boom\nTest Case '-[A.B t]' failed (0.002 seconds).\nTest Suite 'All tests' failed at 2026-01-01 10:00:00.000.\nExecuted 1 test, with 1 failure (0 unexpected) in 0.002 (0.003) seconds\nTest Case '-[A.B t]' started.\nTest Case '-[A.B t]' passed (0.002 seconds).\nTest Suite 'All tests' passed at 2026-01-01 10:00:01.000.\nExecuted 1 test, with 0 failures (0 unexpected) in 0.002 (0.003) seconds\n";
+        let (r, _) = sniff(log, "", 0).unwrap();
+        assert!(r.contains("failed: 1") && !r.contains("retry"), "{r}");
+    }
+
+    #[test]
+    fn retries_and_restarts_in_a_run_that_succeeded_are_not_failures() {
+        let log = "Test Case '-[A.B cr]' started.\nT.swift:3: Fatal error: CR\nTest Case '-[A.B cr]' started.\nTest Case '-[A.B cr]' passed (0.001 seconds).\nTest Case '-[A.B f]' started.\n/d/T.swift:9: error: -[A.B f] : boom\nTest Case '-[A.B f]' failed (0.002 seconds).\nTest Case '-[A.B f]' started.\nTest Case '-[A.B f]' passed (0.002 seconds).\nTest Suite 'All tests' failed at 2026-01-01 10:00:00.000.\nExecuted 3 tests, with 1 failure (0 unexpected) in 0.002 (0.003) seconds\n** TEST SUCCEEDED **\n";
+        let (r, _) = sniff(log, "", 0).unwrap();
+        assert!(
+            r.contains("failed: 0") && r.contains("passed on retry"),
+            "{r}"
+        );
     }
 }

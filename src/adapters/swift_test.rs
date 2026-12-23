@@ -920,7 +920,11 @@ pub fn swift_testing_events(text: &str) -> Vec<(String, String)> {
         .unwrap()
     });
     re.captures_iter(&crate::ladder::strip_ansi(text))
-        .filter(|c| !c["name"].contains(" recorded a"))
+        // An issue line whose message ends like a result line.
+        .filter(|c| {
+            let name = &c["name"];
+            !name.contains("\" recorded a") && !name.contains(") recorded a")
+        })
         .filter_map(|c| {
             let what = c.name("ran").or_else(|| c.name("what"))?;
             Some((c["name"].to_string(), what.as_str().to_string()))
