@@ -618,10 +618,7 @@ fn show_unmatched(
     if rows.is_empty() {
         rows = asserts.to_vec();
     }
-    let label = format!(
-        "One of {} same-named failures (not necessarily this one):",
-        asserts.len()
-    );
+    let label = same_named_label(asserts.len());
     for (i, d) in distinct.into_iter().enumerate() {
         let lines = out.extra.entry(rows[i % rows.len()]).or_default();
         lines.push(label.clone());
@@ -680,6 +677,82 @@ fn suite_section(message: &str) -> Option<&str> {
     None
 }
 
+/// The label of a detail that could belong to any of `n` rows.
+fn same_named_label(n: usize) -> String {
+    format!("One of {n} same-named failures (not necessarily this one):")
+}
+
+/// The suite rows one printed path could mean. Projects load one file each,
+/// so there can be thousands: built once per path, each row handed out once.
+struct SuiteRows {
+    /// Candidate files.
+    files: Vec<usize>,
+    rows: Vec<usize>,
+    /// Rows by their error message, and how many were handed out.
+    by_message: HashMap<String, (Vec<usize>, usize)>,
+    next: usize,
+}
+
+impl SuiteRows {
+    /// A file whose cwd-relative path is the printed one is meant; otherwise
+    /// every file the printed path ends.
+    fn new(
+        printed: &str,
+        known: &Paths,
+        failed: &[usize],
+        row_of: &HashMap<usize, usize>,
+        cwd: &str,
+        failures: &[Failure],
+    ) -> Self {
+        let exact = format!("{cwd}/{}", printed.trim_start_matches("./"));
+        let mut files: Vec<usize> = known.named(printed).collect();
+        if files.iter().any(|&k| known.paths[k] == exact) {
+            files.retain(|&k| known.paths[k] == exact);
+        }
+        let files: Vec<usize> = files.into_iter().map(|k| failed[k]).collect();
+        let rows: Vec<usize> = files
+            .iter()
+            .filter_map(|i| row_of.get(i).copied())
+            .collect();
+        let mut by_message: HashMap<String, (Vec<usize>, usize)> = HashMap::new();
+        for &row in &rows {
+            let same = by_message.entry(failures[row].msg.clone()).or_default();
+            same.0.push(row);
+        }
+        Self {
+            files,
+            rows,
+            by_message,
+            next: 0,
+        }
+    }
+
+    /// The row for a block headed `first`, and whether it is certainly that
+    /// block's: the only candidate, or the only one with that message.
+    fn take(&mut self, first: &str, used: &mut HashSet<usize>) -> Option<(usize, bool)> {
+        let bare = first.split_once(": ").map(|(_, message)| message);
+        for key in [Some(first), bare].into_iter().flatten() {
+            let Some((same, next)) = self.by_message.get_mut(key) else {
+                continue;
+            };
+            while let Some(&row) = same.get(*next) {
+                *next += 1;
+                if used.insert(row) {
+                    return Some((row, same.len() == 1));
+                }
+            }
+        }
+        while let Some(&row) = self.rows.get(self.next) {
+            self.next += 1;
+            if used.insert(row) {
+                return Some((row, self.rows.len() == 1));
+            }
+        }
+        // More errors than rows: the extra ones join the first.
+        self.rows.first().map(|&row| (row, self.rows.len() == 1))
+    }
+}
+
 /// Failures from the blocks listed under failed suites. Only the JSON report
 /// says what failed: a block needs a failed file, and for a hook a suite of
 /// that file. `suites` are the (file, failure) rows the files gave already.
@@ -697,32 +770,55 @@ fn add_suite_blocks(
     let failed: Vec<usize> = (0..files.len())
         .filter(|&i| files[i].status == "failed")
         .collect();
-    let mut describes: HashSet<(usize, String)> = HashSet::new();
+    // The files holding each `describe`.
+    let mut describes: HashMap<String, Vec<usize>> = HashMap::new();
     for &i in &failed {
         for a in &files[i].asserts {
             for depth in 1..=a.ancestors.len() {
-                describes.insert((i, name_key(&a.ancestors[..depth].join(" > "))));
+                let name = name_key(&a.ancestors[..depth].join(" > "));
+                let holding = describes.entry(name).or_default();
+                if holding.last() != Some(&i) {
+                    holding.push(i);
+                }
             }
         }
     }
     let known = Paths::new(failed.iter().map(|&i| files[i].name.as_str()).collect());
     let row_of: HashMap<usize, usize> = suites.iter().copied().collect();
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let cwd = cwd.to_string_lossy();
+    let mut meant: HashMap<&str, SuiteRows> = HashMap::new();
+    for d in blocks.iter().filter(|d| d.test.is_empty()) {
+        meant
+            .entry(d.file.as_str())
+            .or_insert_with(|| SuiteRows::new(&d.file, &known, &failed, &row_of, &cwd, failures));
+    }
+    // Hook blocks: files holding the suite, and the next one whose
+    // placeholder row may still be replaced.
+    let mut hooks: HashMap<(&str, String), (Vec<usize>, usize)> = HashMap::new();
+    let mut used: HashSet<usize> = HashSet::new();
     let mut replaced: HashSet<usize> = HashSet::new();
     let mut added = 0;
-    for d in blocks {
-        let mut of_file = known.named(&d.file).map(|k| failed[k]);
+    // Blocks only one file can have printed first, so a longer path's block
+    // does not lose its row to a shorter one that also matches it.
+    let certain = |d: &&&ErrorDetail| {
+        d.test.is_empty()
+            && meant
+                .get(d.file.as_str())
+                .is_some_and(|m| m.files.len() == 1)
+    };
+    let (first, rest): (Vec<&ErrorDetail>, Vec<&ErrorDetail>) =
+        blocks.iter().partition(|d| certain(d));
+    for d in first.into_iter().chain(rest) {
         if d.test.is_empty() {
-            let Some(first) = of_file.next() else {
+            let Some(pool) = meant.get_mut(d.file.as_str()) else {
                 continue;
             };
+            if pool.files.is_empty() {
+                continue;
+            }
             d.claimed.set(true);
-            // Projects load one file each: prefer the row with this error.
-            let rows: Vec<usize> = std::iter::once(first)
-                .chain(of_file)
-                .filter_map(|i| row_of.get(&i).copied())
-                .collect();
-            let same = |r: &&usize| first_line(d).contains(&failures[**r].msg);
-            if let Some(&row) = rows.iter().find(same).or(rows.first()) {
+            if let Some((row, is_certain)) = pool.take(first_line(d), &mut used) {
                 let f = &mut failures[row];
                 let extra: Vec<String> = if first_line(d).contains(&f.msg) {
                     d.causes.clone()
@@ -730,25 +826,40 @@ fn add_suite_blocks(
                     d.lines().collect()
                 };
                 let new: Vec<String> = extra.into_iter().filter(|l| !f.trace.contains(l)).collect();
+                if !new.is_empty() && !is_certain {
+                    f.trace.push(same_named_label(pool.rows.len()));
+                }
                 f.trace.extend(new);
                 continue;
             }
         } else {
             let name = name_key(&d.test);
-            let holders: Vec<usize> = of_file
-                .filter(|&i| describes.contains(&(i, name.clone())))
-                .collect();
+            let (holders, next) =
+                hooks
+                    .entry((d.file.as_str(), name.clone()))
+                    .or_insert_with(|| {
+                        let holding = describes.get(&name).map_or(&[][..], Vec::as_slice);
+                        let holding = holding
+                            .iter()
+                            .copied()
+                            .filter(|&i| same_file(&files[i].name, &d.file));
+                        (holding.collect(), 0)
+                    });
             if holders.is_empty() {
                 continue;
             }
             d.claimed.set(true);
             // A file whose only error is a hook's has a row saying nothing
             // but that it failed to run: this block is that error.
-            let empty = holders.iter().find_map(|i| {
-                let &row = row_of.get(i)?;
-                (files[*i].message.is_empty() && !replaced.contains(&row)).then_some(row)
-            });
-            replaced.extend(empty);
+            while let Some(&i) = holders.get(*next) {
+                *next += 1;
+                let empty = row_of
+                    .get(&i)
+                    .is_some_and(|&row| files[i].message.is_empty() && replaced.insert(row));
+                if empty {
+                    break;
+                }
+            }
         }
         added += 1;
         failures.push(Failure {

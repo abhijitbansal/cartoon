@@ -860,6 +860,94 @@ mod tests {
         }
     }
 
+    /// Files that failed to load: (JSON path, message) rows, and printed
+    /// (path, message, cause) blocks. Returns each row's trace.
+    fn load_errors(files: &[(&str, &str)], blocks: &[(&str, &str, &str)]) -> Vec<String> {
+        let rows: Vec<serde_json::Value> = files
+            .iter()
+            .map(|(name, message)| {
+                serde_json::json!({"name": name, "status": "failed", "message": message, "assertionResults": []})
+            })
+            .collect();
+        let json = serde_json::json!({"numTotalTests": 0, "numPassedTests": 0, "numFailedTests": 0, "startTime": 0, "success": false, "testResults": rows});
+        let (r, n) = ("\u{23af}\u{23af}\u{23af}", blocks.len());
+        let mut stderr = format!("{r} Failed Suites {n} {r}\n\n");
+        for (k, (path, message, cause)) in blocks.iter().enumerate() {
+            stderr.push_str(&format!(
+                " FAIL  {path} [ {path} ]\nError: {message}\n \u{276f} {path}:1:7\n\nCaused by: Error: {cause}\n \u{276f} {path}:1:42\n\n{r}[{}/{n}]{r}\n\n",
+                k + 1
+            ));
+        }
+        let report = parse_run(&json.to_string(), &stderr);
+        assert_eq!(report.failures.len(), files.len(), "{:?}", report.failures);
+        report.failures.iter().map(|f| f.trace.join("\n")).collect()
+    }
+
+    const UNCERTAIN: &str = "not necessarily this one";
+
+    #[test]
+    fn projects_loading_one_file_each_get_one_cause_labelled_uncertain() {
+        let row = ("/p/x.test.js", "SETUP failed");
+        let t = load_errors(
+            &[row, row],
+            &[
+                ("x.test.js", "SETUP failed", "ROOT_P2"),
+                ("x.test.js", "SETUP failed", "ROOT_P1"),
+            ],
+        );
+        assert!(
+            t[0].contains("ROOT_P2") && !t[0].contains("ROOT_P1"),
+            "{t:?}"
+        );
+        assert!(
+            t[1].contains("ROOT_P1") && !t[1].contains("ROOT_P2"),
+            "{t:?}"
+        );
+        assert!(t.iter().all(|t| t.contains(UNCERTAIN)), "{t:?}");
+    }
+
+    #[test]
+    fn a_distinct_message_picks_its_row_without_a_label() {
+        let t = load_errors(
+            &[("/p/x.test.js", "first"), ("/p/x.test.js", "second")],
+            &[
+                ("x.test.js", "second", "OF_SECOND"),
+                ("x.test.js", "first", "OF_FIRST"),
+            ],
+        );
+        assert!(
+            t[0].contains("OF_FIRST") && !t[0].contains("OF_SECOND"),
+            "{t:?}"
+        );
+        assert!(t[1].contains("OF_SECOND"), "{t:?}");
+        assert!(t.iter().all(|t| !t.contains(UNCERTAIN)), "{t:?}");
+    }
+
+    #[test]
+    fn a_cause_stays_with_the_path_it_was_printed_for() {
+        let cwd = std::env::current_dir().unwrap();
+        let cwd = cwd.to_str().unwrap();
+        for (root, certain) in [(cwd, true), ("/elsewhere", false)] {
+            let (pkg, top) = (format!("{root}/pkg/x.test.js"), format!("{root}/x.test.js"));
+            let t = load_errors(
+                &[(pkg.as_str(), "boom"), (top.as_str(), "boom")],
+                &[
+                    ("x.test.js", "boom", "CAUSE_ROOT"),
+                    ("pkg/x.test.js", "boom", "CAUSE_PKG"),
+                ],
+            );
+            assert!(
+                t[0].contains("CAUSE_PKG") && !t[0].contains("CAUSE_ROOT"),
+                "{t:?}"
+            );
+            assert!(
+                t[1].contains("CAUSE_ROOT") && !t[1].contains("CAUSE_PKG"),
+                "{t:?}"
+            );
+            assert_eq!(!t[1].contains(UNCERTAIN), certain, "{t:?}");
+        }
+    }
+
     #[test]
     fn missing_json_file_is_a_parse_error() {
         // vitest died before writing its report: fall back generically.
