@@ -394,6 +394,10 @@ fn parse_cargo_test(stdout: &str, stderr: &str) -> Result<TestReport> {
         failures.push(failure_from_block(name, &block));
     }
 
+    let dead = dead_binary_failures(stdout, stderr);
+    failed += dead.len() as u64;
+    failures.extend(dead);
+
     Ok(TestReport {
         runner: "cargo-test",
         total: passed + failed + ignored,
@@ -403,6 +407,150 @@ fn parse_cargo_test(stdout: &str, stderr: &str) -> Result<TestReport> {
         duration_s,
         failures,
     })
+}
+
+/// Last lines of a dead test binary's own stderr kept in its trace.
+const DEAD_TRACE_LINES: usize = 10;
+
+/// A test target cargo reports as failed.
+struct FailedTarget<'a> {
+    /// `--lib`, `--test crash`, `--doc`, ...
+    spec: &'a str,
+    /// The status in cargo's `Caused by:` block. libtest's own exit after
+    /// failing tests (101) has none.
+    status: Option<&'a str>,
+    /// What stderr held between the target's `Running` line and the error.
+    output: Vec<&'a str>,
+}
+
+fn failed_targets(stderr: &str) -> Vec<FailedTarget<'_>> {
+    static RERUN: OnceLock<Regex> = OnceLock::new();
+    static STATUS: OnceLock<Regex> = OnceLock::new();
+    let rerun = re(
+        &RERUN,
+        r"^error: (?:doc)?test failed, to rerun pass `(.+)`$",
+    );
+    let status = re(
+        &STATUS,
+        r"^\s+process didn't exit successfully: .*` \((.+)\)$",
+    );
+    let lines: Vec<&str> = stderr.lines().map(str::trim_end).collect();
+    let mut targets = Vec::new();
+    let mut start = 0;
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim_start();
+        if t.starts_with("Running ") || t.starts_with("Doc-tests ") {
+            start = i + 1;
+        } else if let Some(c) = rerun.captures(line) {
+            let cause = (i + 1..lines.len())
+                .find(|&j| !lines[j].is_empty())
+                .filter(|&j| lines[j] == "Caused by:")
+                .and_then(|j| status.captures(lines.get(j + 1)?));
+            targets.push(FailedTarget {
+                spec: c.get(1).map_or("", |m| m.as_str()),
+                status: cause.and_then(|c| c.get(1)).map(|m| m.as_str()),
+                output: lines[start.min(i)..i]
+                    .iter()
+                    .copied()
+                    .filter(|l| !l.is_empty())
+                    .collect(),
+            });
+            start = i + 1;
+        }
+    }
+    targets
+}
+
+/// The line of a dead binary's output that says why.
+fn death_reason<'a>(output: &[&'a str]) -> Option<&'a str> {
+    const MARKERS: &[&str] = &[
+        "overflowed its stack",
+        "fatal runtime error",
+        "panicked at ",
+    ];
+    let at = output
+        .iter()
+        .position(|l| MARKERS.iter().any(|m| l.contains(m)))?;
+    Some(output[at])
+}
+
+fn target_failure(target: &FailedTarget<'_>, why: String) -> Failure {
+    let mut msg = why;
+    if let Some(reason) = death_reason(&target.output) {
+        msg.push_str("; ");
+        msg.push_str(reason);
+    }
+    let skip = target.output.len().saturating_sub(DEAD_TRACE_LINES);
+    let mut trace = Vec::new();
+    if skip > 0 {
+        trace.push(format!("\u{2026} +{skip} lines omitted (see raw_log)"));
+    }
+    trace.extend(target.output[skip..].iter().map(|l| l.to_string()));
+    Failure {
+        id: target.spec.to_string(),
+        loc: String::new(),
+        msg,
+        trace,
+    }
+}
+
+/// Failures the `test result:` lines cannot show: a binary that died before
+/// printing one, and the tests it had already marked `FAILED`.
+fn dead_binary_failures(stdout: &str, stderr: &str) -> Vec<Failure> {
+    static FAILED_LINE: OnceLock<Regex> = OnceLock::new();
+    static FAILED_RESULT: OnceLock<Regex> = OnceLock::new();
+    let targets = failed_targets(stderr);
+    let mut out: Vec<Failure> = targets
+        .iter()
+        .filter_map(|t| {
+            let status = t.status?;
+            Some(target_failure(t, format!("test binary died: {status}")))
+        })
+        .collect();
+    // A failed target without a `Caused by:` should have printed a FAILED
+    // result (`harness = false` targets print none).
+    let silent: Vec<&FailedTarget<'_>> = targets.iter().filter(|t| t.status.is_none()).collect();
+    let results = re(&FAILED_RESULT, r"(?m)^test result: FAILED\.")
+        .find_iter(stdout)
+        .count();
+    if silent.len() > results {
+        if results == 0 {
+            out.extend(
+                silent
+                    .iter()
+                    .map(|t| target_failure(t, "test target failed with no result".into())),
+            );
+        } else {
+            let specs: Vec<&str> = silent.iter().map(|t| t.spec).collect();
+            out.extend((results..silent.len()).map(|n| Failure {
+                id: format!("(failed target {})", n - results + 1),
+                loc: String::new(),
+                msg: format!(
+                    "a test target failed with no result, one of: {}",
+                    specs.join(", ")
+                ),
+                trace: Vec::new(),
+            }));
+        }
+    }
+    if out.is_empty() {
+        return out;
+    }
+    let summarised = failing_names(stdout);
+    let mut seen: Vec<&str> = Vec::new();
+    for c in re(&FAILED_LINE, r"(?m)^test (.+?) \.\.\. FAILED$").captures_iter(stdout) {
+        let name = c.get(1).map_or("", |m| m.as_str());
+        if !summarised.iter().any(|n| n == name) && !seen.contains(&name) {
+            seen.push(name);
+        }
+    }
+    out.extend(seen.into_iter().map(|name| Failure {
+        id: name.to_string(),
+        loc: String::new(),
+        msg: "failed before its test binary died, so its message was never printed".into(),
+        trace: Vec::new(),
+    }));
+    out
 }
 
 /// `--- STDOUT: <name> ---` / `--- STDERR: <name> ---` blocks, merged per
@@ -915,6 +1063,65 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; 
         let r = parse_test(NOCAPTURE_NO_PANIC, "");
         assert_eq!(r.failures.len(), 1);
         assert_eq!(r.failures[0].id, "tests::t_fail");
+    }
+
+    #[test]
+    fn a_crashed_binary_beside_ordinary_failures_is_listed() {
+        // `cargo test --no-fail-fast`: the lib fails, `--test crash` aborts,
+        // `--test exits` calls exit(3).
+        let r = parse_test(
+            &fixture("crashed-binary.stdout"),
+            &fixture("crashed-binary.stderr"),
+        );
+        assert_eq!((r.total, r.passed, r.failed), (5, 2, 3));
+        assert_eq!(r.failures.len(), 3, "{:?}", r.failures);
+        let f = failure(&r, "--test crash");
+        assert!(f.msg.contains("signal: 6, SIGABRT"), "{}", f.msg);
+        let f = failure(&r, "--test exits");
+        assert!(f.msg.contains("exit status: 3"), "{}", f.msg);
+    }
+
+    const PASSED_ONE: &str = "\
+running 1 test
+test tests::ok ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+
+    #[test]
+    fn a_crash_keeps_its_own_output_and_the_failures_seen_before_it() {
+        let stdout = format!("{PASSED_ONE}\nrunning 2 tests\ntest bad ... FAILED\ntest deep ... ");
+        let stderr = "     Running tests/so.rs (target/debug/deps/so-1)
+
+thread 'deep' (1) has overflowed its stack
+fatal runtime error: stack overflow, aborting
+error: test failed, to rerun pass `--test so`
+
+Caused by:
+  process didn't exit successfully: `/p/so-1` (signal: 6, SIGABRT: process abort signal)
+";
+        let r = parse_test(&stdout, stderr);
+        assert_eq!((r.total, r.passed, r.failed), (3, 1, 2));
+        assert!(failure(&r, "bad")
+            .msg
+            .contains("before its test binary died"));
+        let f = failure(&r, "--test so");
+        assert!(f.msg.contains("overflowed its stack"), "{}", f.msg);
+        assert!(f.trace.iter().any(|l| l.contains("stack overflow")));
+    }
+
+    #[test]
+    fn a_failed_target_with_no_result_and_no_cause_is_listed() {
+        // A `harness = false` target that panics: exit 101, no `Caused by`.
+        let stderr = "     Running tests/own.rs (target/debug/deps/own-1)
+thread 'main' panicked at tests/own.rs:2:5:
+boom
+error: test failed, to rerun pass `--test own`
+";
+        let r = parse_test(PASSED_ONE, stderr);
+        assert_eq!((r.total, r.failed), (2, 1));
+        let f = failure(&r, "--test own");
+        assert!(f.msg.contains("tests/own.rs:2:5"), "{}", f.msg);
     }
 
     #[test]

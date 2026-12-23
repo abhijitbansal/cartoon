@@ -1,0 +1,21 @@
+   Compiling demo v0.1.0 (/tmp/rs)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.20s
+     Running unittests src/lib.rs (target/debug/deps/demo-01aee8672a305f11)
+error: test failed, to rerun pass `--lib`
+     Running tests/crash.rs (target/debug/deps/crash-b73f06b91c34ddd2)
+error: test failed, to rerun pass `--test crash`
+
+Caused by:
+  process didn't exit successfully: `/tmp/rs/target/debug/deps/crash-b73f06b91c34ddd2` (signal: 6, SIGABRT: process abort signal)
+     Running tests/exits.rs (target/debug/deps/exits-31fe9fb55c42584b)
+error: test failed, to rerun pass `--test exits`
+
+Caused by:
+  process didn't exit successfully: `/tmp/rs/target/debug/deps/exits-31fe9fb55c42584b` (exit status: 3)
+note: test exited abnormally; to see the full output pass --no-capture to the harness.
+     Running tests/fine.rs (target/debug/deps/fine-7343b028fa37525b)
+   Doc-tests demo
+error: 3 targets failed:
+    `--lib`
+    `--test crash`
+    `--test exits`
