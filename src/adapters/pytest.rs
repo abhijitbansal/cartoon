@@ -508,10 +508,9 @@ fn subtest_labels(
             continue;
         };
         has_summary = true;
-        if let Some((label, ids)) = cases.summary_line(line) {
-            for id in ids {
-                labels.entry(*id).or_default().push(label.to_string());
-            }
+        // A line naming several testcases labels none: it is only one of them.
+        if let Some((label, [id])) = cases.summary_line(line) {
+            labels.entry(*id).or_default().push(label.to_string());
         }
     }
     if has_summary {
@@ -835,6 +834,15 @@ mod tests {
             r.failures.iter().map(|f| f.id.clone()).collect::<Vec<_>>(),
             labelled
         );
+    }
+
+    #[test]
+    fn a_label_naming_two_testcases_goes_to_neither() {
+        let case = r#"<testcase classname="t" name="test_x" file="t.py"><failure message="boom">E boom</failure></testcase>"#;
+        let xml = format!("<testsuite>{case}{case}</testsuite>");
+        let r = parse_junit_with(&xml, "pytest", "SUBFAILED(i=1) t.py::test_x - boom\n").unwrap();
+        let ids: Vec<&str> = r.failures.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, ["t.py::test_x", "t.py::test_x"]);
     }
 
     #[test]
