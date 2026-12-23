@@ -208,15 +208,31 @@ fn panic_msg(block: &str) -> String {
 struct Panics(HashMap<String, VecDeque<String>>);
 
 impl Panics {
-    fn of(stream: &str) -> Self {
-        static HEAD: OnceLock<Regex> = OnceLock::new();
+    /// Panics on stderr. libtest's report never goes there, so a message may
+    /// hold lines that look like one.
+    fn on_stderr(stream: &str) -> Self {
         static BOUNDARY: OnceLock<Regex> = OnceLock::new();
-        let head = re(&HEAD, r"(?m)^thread '(.*)'(?: \(\d+\))? panicked at ");
-        // A block runs to the next thread panic or cargo/libtest banner.
+        let boundary = re(
+            &BOUNDARY,
+            r"(?m)^(?:thread '|error: (?:doc)?test failed|\s+Running |\s+Doc-tests )",
+        );
+        Self::between(stream, boundary)
+    }
+
+    /// Panics mixed into stdout (`2>&1`), where the report follows them.
+    fn on_stdout(stream: &str) -> Self {
+        static BOUNDARY: OnceLock<Regex> = OnceLock::new();
         let boundary = re(
             &BOUNDARY,
             r"(?m)^(?:thread '|error: test failed|\s+Running |---- |failures:|test result:|running \d+ tests?)",
         );
+        Self::between(stream, boundary)
+    }
+
+    /// Each block runs from its `thread` line to the next `boundary`.
+    fn between(stream: &str, boundary: &Regex) -> Self {
+        static HEAD: OnceLock<Regex> = OnceLock::new();
+        let head = re(&HEAD, r"(?m)^thread '(.*)'(?: \(\d+\))? panicked at ");
         let ends: Vec<usize> = boundary.find_iter(stream).map(|b| b.start()).collect();
         let mut panics: HashMap<String, VecDeque<String>> = HashMap::new();
         for c in head.captures_iter(stream) {
@@ -885,12 +901,14 @@ fn failure_rows(stdout: &str, stderr: &str) -> (Vec<Failure>, u64) {
         let (mut on_stderr, mut on_stdout) = (None, None);
         let mut panic_of = |name: &str| {
             let printed = match run {
-                Some(run) => on_stderr.get_or_insert_with(|| Panics::of(&run.output.join("\n"))),
-                None => unowned.get_or_insert_with(|| Panics::of(stderr)),
+                Some(run) => {
+                    on_stderr.get_or_insert_with(|| Panics::on_stderr(&run.output.join("\n")))
+                }
+                None => unowned.get_or_insert_with(|| Panics::on_stderr(stderr)),
             };
             printed.take(name).or_else(|| {
                 on_stdout
-                    .get_or_insert_with(|| Panics::of(&segment.lines.join("\n")))
+                    .get_or_insert_with(|| Panics::on_stdout(&segment.lines.join("\n")))
                     .take(name)
             })
         };
@@ -1754,6 +1772,25 @@ error: test failed, to rerun pass `--test crash`
         // `a_bad` failed like any test; it is not why the binary died.
         let crash = failure(&r, "--test crash");
         assert!(!crash.msg.contains("a_bad"), "{}", crash.msg);
+    }
+
+    #[test]
+    fn nocapture_keeps_a_panic_message_that_looks_like_a_report() {
+        let stderr = "     Running tests/a.rs (target/debug/deps/a-1)
+thread 'real' panicked at src/lib.rs:3:1:
+before
+failures:
+    fake::name
+after
+error: test failed, to rerun pass `--test a`
+";
+        let r = parse_test(&failing_segment(&[("real", "")]), stderr);
+        assert_eq!(ids(&r), ["real"]);
+        assert!(
+            r.failures[0].msg.ends_with("after"),
+            "{}",
+            r.failures[0].msg
+        );
     }
 
     #[test]
