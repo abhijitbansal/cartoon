@@ -1,5 +1,5 @@
 use super::report::{Failure, TestReport};
-use super::{basename, is_python_module, Adapter, ParseOutcome, Prepared};
+use super::{basename, is_python_module, jvm_reports, Adapter, ParseOutcome, Prepared};
 use crate::runner::Captured;
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -26,6 +26,9 @@ const NON_TEST_FLAGS: &[&str] = &[
 
 /// Captured stdout/stderr/log lines attached to one failure, at most.
 const MAX_CAPTURED_LINES: usize = 10;
+/// Name prefix of the junit file we ask for, to tell it from the snapshot
+/// taken of a user's file.
+const OWN_REPORT: &str = "cartoon-junit-";
 
 impl Adapter for Pytest {
     fn name(&self) -> &'static str {
@@ -53,16 +56,15 @@ impl Adapter for Pytest {
         is_pytest && !argv.iter().any(|a| NON_TEST_FLAGS.contains(&a.as_str()))
     }
     fn prepare(&self, mut argv: Vec<String>) -> Prepared {
-        if user_junit_path(&argv).is_some() {
+        if let Some(user) = user_junit_path(&argv) {
             // The user wants the junit file themselves: parse() reads their
             // path rather than injecting a second one that would steal it.
-            return Prepared {
-                argv,
-                artifact: None,
-            };
+            // Note what it looks like now: an earlier run may have left it.
+            let artifact = jvm_reports::snapshot(&[user]);
+            return Prepared { argv, artifact };
         }
         let artifact = tempfile::Builder::new()
-            .prefix("cartoon-junit-")
+            .prefix(OWN_REPORT)
             .suffix(".xml")
             .tempfile()
             .ok();
@@ -90,10 +92,7 @@ impl Adapter for Pytest {
         Some(strip_injected_junit_line(&captured.stdout))
     }
     fn parse(&self, captured: &Captured, prepared: &Prepared) -> Result<ParseOutcome> {
-        let path = prepared
-            .artifact_path()
-            .or_else(|| user_junit_path(&prepared.argv))
-            .context("pytest adapter has no junit artifact")?;
+        let path = report_path(prepared)?;
         let xml = std::fs::read_to_string(&path).context("junit xml missing")?;
         let mut report = parse_junit_with(&xml, "pytest", &captured.stdout)?;
         // Session-level outcomes the junit xml never records.
@@ -106,6 +105,22 @@ impl Adapter for Pytest {
             passthrough_stderr: (!captured.stderr.is_empty()).then(|| captured.stderr.clone()),
         })
     }
+}
+
+/// The junit file to read: the temp file we named, or the user's own when
+/// this run wrote it. A run that dies first leaves the previous run's file.
+fn report_path(prepared: &Prepared) -> Result<PathBuf> {
+    let ours = prepared.artifact_path().filter(|p| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(OWN_REPORT))
+    });
+    if let Some(path) = ours {
+        return Ok(path);
+    }
+    let user = user_junit_path(&prepared.argv).context("pytest adapter has no junit artifact")?;
+    let written = jvm_reports::written_this_run(prepared, std::slice::from_ref(&user))?;
+    anyhow::ensure!(!written.is_empty(), "junit xml not written by this run");
+    Ok(user)
 }
 
 /// A user-supplied `--junit-xml`/`--junitxml` path (`=` or two-token form).
@@ -615,8 +630,9 @@ mod tests {
         ] {
             let p = Pytest.prepare(a.clone());
             assert_eq!(p.argv, a, "nothing injected");
-            assert!(p.artifact.is_none());
-            assert_eq!(user_junit_path(&p.argv), Some(PathBuf::from("out/r.xml")));
+            let user = PathBuf::from("out/r.xml");
+            assert_ne!(p.artifact_path(), Some(user.clone()), "not ours to delete");
+            assert_eq!(user_junit_path(&p.argv), Some(user));
         }
         assert_eq!(user_junit_path(&argv(&["pytest", "-q"])), None);
     }
@@ -625,18 +641,12 @@ mod tests {
     fn parse_reads_the_user_junit_file() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.xml");
-        std::fs::copy(
-            format!(
-                "{}/tests/fixtures/pytest/mixed.xml",
-                env!("CARGO_MANIFEST_DIR")
-            ),
-            &path,
-        )
-        .unwrap();
         let prepared = Pytest.prepare(vec![
             "pytest".into(),
             format!("--junitxml={}", path.display()),
         ]);
+        // The run writes the file.
+        std::fs::write(&path, fixture_text("mixed.xml")).unwrap();
         let out = Pytest.parse(&captured("", false), &prepared).unwrap();
         match out.report {
             crate::adapters::AdapterReport::Tests(r) => assert_eq!(r.failed, 1),
@@ -747,11 +757,11 @@ mod tests {
     fn subtests_run_of(fixture: &str, stdout: &str) -> crate::adapters::report::TestReport {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("r.xml");
-        std::fs::write(&path, fixture_text(fixture)).unwrap();
         let prepared = Pytest.prepare(vec![
             "pytest".into(),
             format!("--junitxml={}", path.display()),
         ]);
+        std::fs::write(&path, fixture_text(fixture)).unwrap();
         match Pytest
             .parse(&captured(stdout, false), &prepared)
             .unwrap()

@@ -1,6 +1,6 @@
 use super::jest::{self, ConsoleEntry, ErrorDetail};
 use super::report::{is_noise_frame, Failure};
-use super::{basename, Adapter, ParseOutcome, Prepared};
+use super::{basename, jvm_reports, Adapter, ParseOutcome, Prepared};
 use crate::runner::Captured;
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -34,10 +34,9 @@ impl Adapter for Vitest {
         if user_reporting(&argv) {
             // The user chose their own reporter/output file: leave argv
             // alone; parse() reads their JSON file, or stdout.
-            return Prepared {
-                argv,
-                artifact: None,
-            };
+            // Their report file may be an earlier run's: note its state.
+            let artifact = user_json_output(&argv).and_then(|f| jvm_reports::snapshot(&[f]));
+            return Prepared { argv, artifact };
         }
         // vitest >= 4 writes `--reporter=json` output to a file under the
         // project (.vitest/json/output.json) instead of stdout, so always
@@ -45,7 +44,7 @@ impl Adapter for Vitest {
         // default reporter keeps vitest's human report (and console output)
         // on stdout/stderr. Works on vitest 3 and 5.
         let artifact = tempfile::Builder::new()
-            .prefix("cartoon-vitest-")
+            .prefix(OWN_REPORT)
             .suffix(".json")
             .tempfile()
             .ok();
@@ -67,9 +66,7 @@ impl Adapter for Vitest {
         }
     }
     fn parse(&self, captured: &Captured, prepared: &Prepared) -> Result<ParseOutcome> {
-        let file = prepared
-            .artifact_path()
-            .or_else(|| user_json_output(&prepared.argv));
+        let file = report_path(prepared)?;
         let json = match &file {
             Some(p) => std::fs::read_to_string(p).context("vitest JSON report missing")?,
             None => captured.stdout.clone(),
@@ -122,6 +119,28 @@ impl Adapter for Vitest {
 }
 
 /// A user-supplied `--reporter` or `--outputFile` (any form).
+/// The JSON file to read, if there is one: the temp file we named, or the
+/// user's own when this run wrote it. A run that dies first leaves the
+/// previous run's file.
+fn report_path(prepared: &Prepared) -> Result<Option<PathBuf>> {
+    let ours = prepared.artifact_path().filter(|p| {
+        p.file_name()
+            .is_some_and(|n| n.to_string_lossy().starts_with(OWN_REPORT))
+    });
+    if ours.is_some() {
+        return Ok(ours);
+    }
+    let Some(user) = user_json_output(&prepared.argv) else {
+        return Ok(None);
+    };
+    let written = jvm_reports::written_this_run(prepared, std::slice::from_ref(&user))?;
+    anyhow::ensure!(
+        !written.is_empty(),
+        "vitest JSON report not written by this run"
+    );
+    Ok(Some(user))
+}
+
 fn user_reporting(argv: &[String]) -> bool {
     argv.iter().any(|a| {
         let name = a.split('=').next().unwrap_or(a);
@@ -178,6 +197,9 @@ fn vitest_console_entries(stdout: &str) -> Vec<ConsoleEntry> {
 }
 
 const RULE: char = '\u{23af}'; // ⎯
+/// Name prefix of the JSON file we ask for, to tell it from the snapshot
+/// taken of a user's file.
+const OWN_REPORT: &str = "cartoon-vitest-";
 
 /// Lines of a `Serialized Error:` object kept, at most.
 const MAX_SERIALIZED_LINES: usize = 5;
@@ -487,7 +509,8 @@ mod tests {
         ] {
             let p = Vitest.prepare(a.clone());
             assert_eq!(p.argv, a);
-            assert!(p.artifact.is_none());
+            let ours = |f: PathBuf| f.to_string_lossy().contains(OWN_REPORT);
+            assert!(!p.artifact_path().is_some_and(ours));
         }
         assert_eq!(
             user_json_output(&argv(&["vitest", "run", "--outputFile.json", "r.json"])),
