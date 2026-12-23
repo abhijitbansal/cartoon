@@ -1,10 +1,11 @@
 use super::pytest::parse_junit_named;
 use super::report::{Failure, TestReport};
-use super::xctest_log::{Case, Issue, Outcome};
+use super::xctest_log::{Case, Issue, Outcome, TestIndex};
 use super::{basename, Adapter, ParseOutcome, Prepared};
 use crate::runner::Captured;
 use anyhow::{Context, Result};
 use regex::Regex;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -109,6 +110,12 @@ const MAX_ISSUES: usize = 10;
 const MAX_ARG_CHARS: usize = 200;
 /// Most unfinished test names listed for a crash.
 const MAX_NAMES: usize = 10;
+/// Most candidate lines shown for an issue that could be several tests'.
+const MAX_LOCS: usize = 10;
+/// The same for a group so large that every one of its rows repeats them.
+const MAX_WIDE_LOCS: usize = 3;
+/// Most cases an issue with unfamiliar text is spread over.
+const MAX_CANDIDATES: usize = 10;
 /// Last lines of a crashed XCTest case's output kept in its trace.
 const CRASH_TAIL_LINES: usize = 5;
 
@@ -195,8 +202,8 @@ fn add_from_log(report: &mut TestReport, captured: &Captured, evidence: &Evidenc
         .iter()
         .flat_map(|s| super::xctest_log::issues(s))
         .collect();
-    let xml_cases = evidence.swift_testing.as_deref().unwrap_or_default();
-    add_issues(report, &issues, xml_cases);
+    let xml_cases = evidence.swift_testing.as_deref();
+    add_issues(report, &issues, xml_cases, &failed_names(&streams));
     let signals: Vec<Signal> = streams.iter().flat_map(|s| signals(s)).collect();
     add_xctest_crashes(report, &cases, &signals);
     add_swift_testing_crash(report, &streams, &signals, evidence.truncated);
@@ -250,68 +257,228 @@ fn count_from_log(report: &mut TestReport, streams: &[&str], cases: &[Case], evi
 
 /// XCTest cases the log shows as failed and no xunit file lists.
 fn add_missing_xctest(report: &mut TestReport, cases: &[Case]) {
+    let mut rows = TestIndex::new(report.failures.iter().map(|f| f.id.as_str()));
     for case in cases {
-        let listed = report
-            .failures
-            .iter()
-            .any(|f| super::xctest_log::names_test(&f.id, &case.test));
-        if case.outcome == Some(Outcome::Failed) && !listed {
-            add_row(report, &case.test);
+        if case.outcome == Some(Outcome::Failed) && rows.find(&case.test).is_empty() {
+            let at = add_row(report, &case.test);
+            rows.add(at, &case.test);
         }
     }
 }
 
-/// Whether the xunit message is the one of this log issue:
-/// `<msg> (error)[: comment]`.
-fn same_message(xml: &str, issue: &Issue) -> bool {
-    let Some(rest) = xml.strip_prefix(issue.msg.as_str()) else {
-        return false;
-    };
-    match rest.strip_prefix(" (error)") {
-        Some(tail) => tail.strip_prefix(": ").is_none_or(|comment| {
-            let first = comment.lines().next().unwrap_or("").trim();
-            issue.details.first().is_some_and(|d| d == first)
-        }),
-        None => rest.is_empty() || rest.starts_with([':', '\n']),
+/// A message as both the log and the xunit file can spell it: the xunit
+/// attribute turns a tab into a space, so runs of either count as one.
+fn squash(line: &str) -> String {
+    line.split([' ', '\t'])
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn first_line(text: &str) -> String {
+    squash(text.lines().next().unwrap_or(""))
+}
+
+/// A message and its comment's first line.
+type MessageKey = (String, Option<String>);
+
+/// How an xunit message, `<msg> (error)[: comment]`, can read as the message
+/// of a log line. Without the `(error)` marker a `: ` may end the message.
+fn message_keys(xml: &str) -> Vec<MessageKey> {
+    const MARKER: &str = " (error)";
+    if let Some(at) = xml.find(MARKER) {
+        let comment = xml[at + MARKER.len()..].strip_prefix(": ").map(first_line);
+        return vec![(first_line(&xml[..at]), comment)];
+    }
+    let line = first_line(xml);
+    let mut keys = Vec::new();
+    if let Some((head, _)) = line.split_once(": ") {
+        keys.push((head.to_string(), None));
+    }
+    keys.push((line, None));
+    keys
+}
+
+/// The failing xunit cases, indexed so that no issue is compared with every
+/// case.
+struct CaseIndex<'a> {
+    cases: &'a [XmlCase],
+    by_name: HashMap<&'a str, Vec<usize>>,
+    /// Cases holding a message, and how many times each holds it.
+    by_message: HashMap<MessageKey, Vec<(usize, usize)>>,
+    by_name_message: HashMap<(&'a str, MessageKey), Vec<usize>>,
+}
+
+impl<'a> CaseIndex<'a> {
+    fn new(cases: &'a [XmlCase]) -> Self {
+        let mut index = CaseIndex {
+            cases,
+            by_name: HashMap::new(),
+            by_message: HashMap::new(),
+            by_name_message: HashMap::new(),
+        };
+        for (c, case) in cases.iter().enumerate() {
+            if case.msgs.is_empty() {
+                continue;
+            }
+            index.by_name.entry(&case.name).or_default().push(c);
+            for key in case.msgs.iter().flat_map(|m| message_keys(m)) {
+                let holders = index.by_message.entry(key.clone()).or_default();
+                match holders.last_mut() {
+                    Some((last, times)) if *last == c => *times += 1,
+                    _ => {
+                        holders.push((c, 1));
+                        index
+                            .by_name_message
+                            .entry((&case.name, key))
+                            .or_default()
+                            .push(c);
+                    }
+                }
+            }
+        }
+        index
+    }
+
+    /// The key the xunit file would use for `issue`.
+    fn key_of(&self, issue: &Issue) -> MessageKey {
+        let message = squash(&issue.msg);
+        let commented = (message.clone(), issue.details.first().map(|d| squash(d)));
+        if commented.1.is_some() && self.by_message.contains_key(&commented) {
+            commented
+        } else {
+            (message, None)
+        }
     }
 }
 
-/// The cases that may own `issue`. The log names a test by function or
+/// Which cases each issue may belong to. The log names a test by function or
 /// display name, never by suite, so more than one can qualify.
-fn claimers(issue: &Issue, issues: &[Issue], cases: &[XmlCase]) -> Vec<usize> {
-    let having = |keep: &dyn Fn(&XmlCase) -> bool| -> Vec<usize> {
-        (0..cases.len()).filter(|&c| keep(&cases[c])).collect()
-    };
-    let matching = |c: &XmlCase| c.msgs.iter().filter(|m| same_message(m, issue)).count();
-    let exact = having(&|c| c.name == issue.name && matching(c) > 0);
-    if !exact.is_empty() {
-        return exact;
-    }
-    if issue.name.starts_with('"') {
-        // A display name hides the function: any case with this message not
-        // already taken by an issue that names the function.
-        return having(&|c| {
-            let taken = issues
-                .iter()
-                .filter(|i| i.name == c.name && same_message_of(c, i))
-                .count();
-            matching(c) > taken
-        });
-    }
-    let named = having(&|c| c.name == issue.name);
-    if named.len() == 1 {
-        named
-    } else {
-        Vec::new()
-    }
+struct Owners<'a> {
+    /// Each distinct candidate list, once.
+    sets: Vec<Vec<usize>>,
+    /// Per issue, its list in `sets`; `None` when no case fits.
+    of: Vec<Option<usize>>,
+    /// Sets from here on hold issues whose text no case has.
+    unfamiliar_from: usize,
+    index: CaseIndex<'a>,
 }
 
-fn same_message_of(case: &XmlCase, issue: &Issue) -> bool {
-    case.msgs.iter().any(|m| same_message(m, issue))
+/// Whether the log prints this name for a display name.
+fn is_display_name(name: &str) -> bool {
+    name.starts_with('"')
+}
+
+impl<'a> Owners<'a> {
+    fn new(issues: &[Issue], cases: &'a [XmlCase]) -> Self {
+        let mut owners = Owners {
+            sets: Vec::new(),
+            of: vec![None; issues.len()],
+            unfamiliar_from: 0,
+            index: CaseIndex::new(cases),
+        };
+        let matched = owners.match_messages(issues);
+        owners.unfamiliar_from = owners.sets.len();
+        owners.match_names(issues, matched);
+        owners
+    }
+
+    fn push(&mut self, set: Vec<usize>) -> Option<usize> {
+        if set.is_empty() {
+            return None;
+        }
+        self.sets.push(set);
+        Some(self.sets.len() - 1)
+    }
+
+    /// Give each issue the cases that hold its message. Returns which cases
+    /// some issue matched.
+    fn match_messages(&mut self, issues: &[Issue]) -> Vec<bool> {
+        // How many issues name a function and carry a message: a display
+        // name cannot take what these already account for.
+        let mut named: HashMap<(&str, String), usize> = HashMap::new();
+        for issue in issues.iter().filter(|i| !is_display_name(&i.name)) {
+            *named.entry((&issue.name, squash(&issue.msg))).or_default() += 1;
+        }
+        let mut known: HashMap<(Option<&str>, MessageKey), Option<usize>> = HashMap::new();
+        let mut matched = vec![false; self.index.cases.len()];
+        for (i, issue) in issues.iter().enumerate() {
+            let name = (!is_display_name(&issue.name)).then_some(issue.name.as_str());
+            let key = self.index.key_of(issue);
+            let set = match known.get(&(name, key.clone())) {
+                Some(set) => *set,
+                None => {
+                    let cases = match name {
+                        Some(name) => self
+                            .index
+                            .by_name_message
+                            .get(&(name, key.clone()))
+                            .cloned()
+                            .unwrap_or_default(),
+                        None => self.untaken(&key, &named),
+                    };
+                    cases.iter().for_each(|&c| matched[c] = true);
+                    let set = self.push(cases);
+                    known.insert((name, key), set);
+                    set
+                }
+            };
+            self.of[i] = set;
+        }
+        matched
+    }
+
+    /// Cases with this message that the issues naming a function leave over.
+    fn untaken(&self, key: &MessageKey, named: &HashMap<(&str, String), usize>) -> Vec<usize> {
+        let taken = |c: usize| {
+            let name = self.index.cases[c].name.as_str();
+            named.get(&(name, key.0.clone())).copied().unwrap_or(0)
+        };
+        self.index
+            .by_message
+            .get(key)
+            .into_iter()
+            .flatten()
+            .filter(|&&(c, times)| times > taken(c))
+            .map(|&(c, _)| c)
+            .collect()
+    }
+
+    /// An issue whose text no case holds goes to the cases it can still mean:
+    /// those of its name, or for a display name those no issue matched. Too
+    /// many to spread over, and it stays unowned.
+    fn match_names(&mut self, issues: &[Issue], matched: Vec<bool>) {
+        let mut known: HashMap<Option<&str>, Option<usize>> = HashMap::new();
+        for (i, issue) in issues.iter().enumerate() {
+            if self.of[i].is_some() {
+                continue;
+            }
+            let name = (!is_display_name(&issue.name)).then_some(issue.name.as_str());
+            let set = match known.get(&name) {
+                Some(set) => *set,
+                None => {
+                    let cases: Vec<usize> = match name {
+                        Some(name) => self.index.by_name.get(name).cloned().unwrap_or_default(),
+                        None => (0..matched.len())
+                            .filter(|&c| !matched[c] && !self.index.cases[c].msgs.is_empty())
+                            .collect(),
+                    };
+                    let set = if cases.len() > MAX_CANDIDATES {
+                        None
+                    } else {
+                        self.push(cases)
+                    };
+                    known.insert(name, set);
+                    set
+                }
+            };
+            self.of[i] = set;
+        }
+    }
 }
 
 /// One issue as it appears in a failure row.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Entry {
     loc: String,
     text: String,
@@ -344,19 +511,75 @@ fn comment_lines(issue: &Issue) -> usize {
         .count()
 }
 
+/// `expr → false` under `Expectation failed: expr` says nothing new.
+fn restates(line: &str, message: &str) -> bool {
+    line.rsplit_once(" → ").is_some_and(|(expression, value)| {
+        matches!(value, "false" | "()") && message.contains(expression.trim())
+    })
+}
+
 fn value_lines(issue: &Issue) -> impl Iterator<Item = String> + '_ {
     issue.details[comment_lines(issue)..]
         .iter()
+        .filter(|d| !restates(d, &issue.msg))
         .map(|d| format!("{}: {d}", issue.loc))
 }
 
-/// Set a row's `loc` and `msg` from its issues; identical repeats collapse.
+/// The first `max` of `items` joined, with a marker counting the rest.
+fn capped_join(items: &[&str], max: usize, separator: &str) -> String {
+    let mut out = items[..items.len().min(max)].join(separator);
+    if items.len() > max {
+        out.push_str(&format!(
+            "{separator}\u{2026} +{} more (see raw_log)",
+            items.len() - max
+        ));
+    }
+    out
+}
+
+/// Most lines listed for a group shared by this many cases.
+fn entry_cap(candidates: usize) -> usize {
+    if candidates > MAX_CANDIDATES {
+        MAX_WIDE_LOCS
+    } else {
+        MAX_LOCS
+    }
+}
+
+/// The one entry every candidate of an ambiguous group gets: all the lines
+/// it may be, none claimed.
+fn group_entry(issues: &[&Issue], candidates: usize) -> Entry {
+    let mut locs: Vec<&str> = issues.iter().map(|i| i.loc.as_str()).collect();
+    locs.sort_unstable();
+    locs.dedup();
+    let texts: Vec<String> = issues.iter().map(|i| issue_text(i)).collect();
+    let mut seen = HashSet::new();
+    let texts: Vec<&str> = texts
+        .iter()
+        .map(String::as_str)
+        .filter(|t| seen.insert(*t))
+        .collect();
+    let mut loc = capped_join(&locs, entry_cap(candidates), " | ");
+    if locs.len() > 1 {
+        loc.insert_str(0, "one of ");
+    }
+    Entry {
+        loc,
+        text: capped_join(&texts, MAX_ISSUES, " / "),
+    }
+}
+
+/// Set a row's `loc` and `msg` from its entries; identical repeats collapse.
 fn write_entries(row: &mut Failure, entries: Vec<Entry>) {
     let mut unique: Vec<(Entry, usize)> = Vec::new();
+    let mut at: HashMap<Entry, usize> = HashMap::new();
     for entry in entries {
-        match unique.iter_mut().find(|(e, _)| *e == entry) {
-            Some((_, n)) => *n += 1,
-            None => unique.push((entry, 1)),
+        match at.get(&entry) {
+            Some(&i) => unique[i].1 += 1,
+            None => {
+                at.insert(entry.clone(), unique.len());
+                unique.push((entry, 1));
+            }
         }
     }
     let Some((first, _)) = unique.first() else {
@@ -389,95 +612,190 @@ fn write_entries(row: &mut Failure, entries: Vec<Entry>) {
     row.msg = parts.join("; ");
 }
 
-/// Give each Swift Testing failure every issue the log recorded for it, and
-/// list issues the xunit file does not know as rows of their own.
-fn add_issues(report: &mut TestReport, issues: &[Issue], cases: &[XmlCase]) {
-    let owners: Vec<Vec<usize>> = issues.iter().map(|i| claimers(i, issues, cases)).collect();
-    // Equal messages under equal or hidden names: every candidate line is
-    // shown, none is claimed.
-    let entry = |i: usize| {
-        let issue = &issues[i];
-        if owners[i].len() < 2 {
-            return Entry {
-                loc: issue.loc.clone(),
-                text: issue_text(issue),
-            };
-        }
-        let mut locs: Vec<&str> = (0..issues.len())
-            .filter(|&j| owners[j] == owners[i] && issues[j].msg == issue.msg)
-            .map(|j| issues[j].loc.as_str())
-            .collect();
-        locs.sort_unstable();
-        locs.dedup();
-        let locs = locs.join(" | ");
-        Entry {
-            text: format!("(one of {locs}) {}", issue_text(issue)),
-            loc: locs,
-        }
-    };
-    for (c, case) in cases.iter().enumerate() {
-        let Some(row) = report.failures.iter_mut().find(|f| f.id == case.id) else {
-            continue;
-        };
-        let mine: Vec<usize> = (0..issues.len())
-            .filter(|&i| owners[i].contains(&c))
-            .collect();
-        if mine.is_empty() {
-            // Nothing in the log: still list each xunit failure.
-            if case.msgs.len() > 1 {
-                row.msg = case.msgs.join("; ");
-            }
-            continue;
-        }
-        let mut entries: Vec<Entry> = mine.iter().map(|&i| entry(i)).collect();
-        entries.dedup_by(|a, b| a.loc.contains(" | ") && a == b);
-        let mut unused = mine.clone();
-        for msg in &case.msgs {
-            match unused.iter().position(|&i| same_message(msg, &issues[i])) {
-                Some(at) => {
-                    unused.remove(at);
-                }
-                None if unused.is_empty() => entries.push(Entry {
-                    loc: String::new(),
-                    text: msg.clone(),
-                }),
-                None => {}
-            }
-        }
-        write_entries(row, entries);
-        row.trace
-            .extend(mine.iter().flat_map(|&i| value_lines(&issues[i])));
-    }
-    add_unowned_issues(report, issues, &owners);
+/// What one case's row gets from the log.
+#[derive(Default)]
+struct CaseIssues {
+    /// Entries, each with the log position of its first issue.
+    entries: Vec<(usize, Entry)>,
+    trace: Vec<String>,
+    /// Issues per message, to tell which xunit failures the log covers.
+    covered: HashMap<String, usize>,
 }
 
-fn add_unowned_issues(report: &mut TestReport, issues: &[Issue], owners: &[Vec<usize>]) {
-    let unowned: Vec<&Issue> = issues
-        .iter()
-        .zip(owners)
-        .filter_map(|(i, o)| o.is_empty().then_some(i))
-        .collect();
-    let mut names: Vec<&str> = Vec::new();
-    for issue in &unowned {
-        if !names.contains(&issue.name.as_str()) {
-            names.push(&issue.name);
+impl CaseIssues {
+    fn cover(&mut self, issue: &Issue) {
+        *self.covered.entry(squash(&issue.msg)).or_default() += 1;
+    }
+
+    /// The entries in log order, then the xunit failures no log line covers.
+    fn into_row(mut self, case: &XmlCase, row: &mut Failure) {
+        let mut extra = Vec::new();
+        for msg in &case.msgs {
+            let key = message_keys(msg)
+                .into_iter()
+                .map(|(message, _)| message)
+                .find(|m| self.covered.get(m).is_some_and(|&n| n > 0));
+            match key.and_then(|k| self.covered.get_mut(&k)) {
+                Some(n) => *n -= 1,
+                None => extra.push(msg),
+            }
+        }
+        let unmatched: usize = self.covered.values().sum();
+        let missing = extra.len().saturating_sub(unmatched);
+        self.entries.sort_by_key(|(at, _)| *at);
+        let mut entries: Vec<Entry> = self.entries.into_iter().map(|(_, e)| e).collect();
+        entries.extend(extra.into_iter().take(missing).map(|msg| Entry {
+            loc: String::new(),
+            text: msg.clone(),
+        }));
+        write_entries(row, entries);
+        row.trace.extend(self.trace);
+    }
+}
+
+/// Sort the owned issues into their cases: an issue with one candidate is its
+/// own entry, and those sharing several candidates become one entry.
+fn issues_by_case(issues: &[Issue], owners: &Owners) -> Vec<CaseIssues> {
+    let mut by_case: Vec<CaseIssues> = Vec::new();
+    by_case.resize_with(owners.index.cases.len(), CaseIssues::default);
+    let mut groups: Vec<Vec<usize>> = vec![Vec::new(); owners.sets.len()];
+    for (i, issue) in issues.iter().enumerate() {
+        let Some(set) = owners.of[i] else {
+            continue;
+        };
+        match owners.sets[set].as_slice() {
+            &[c] => {
+                let entry = Entry {
+                    loc: issue.loc.clone(),
+                    text: issue_text(issue),
+                };
+                by_case[c].entries.push((i, entry));
+                by_case[c].trace.extend(value_lines(issue));
+                by_case[c].cover(issue);
+            }
+            _ => groups[set].push(i),
         }
     }
-    for name in names {
-        let mine = || unowned.iter().filter(|i| i.name == name);
-        let at = add_row(report, name);
-        let row = &mut report.failures[at];
+    for (set, members) in groups.iter().enumerate() {
+        let Some(&first) = members.first() else {
+            continue;
+        };
+        let mine: Vec<&Issue> = members.iter().map(|&i| &issues[i]).collect();
+        let candidates = owners.sets[set].len();
+        let mut entry = group_entry(&mine, candidates);
+        // Text no case holds: the line may be any candidate's, so say so and
+        // keep each case's own xunit message beside it.
+        let unsure = set >= owners.unfamiliar_from;
+        if unsure {
+            entry.text = format!("(one of {candidates} candidate tests) {}", entry.text);
+        }
+        let shown = entry_cap(candidates);
+        let mut trace: Vec<String> = mine
+            .iter()
+            .take(shown)
+            .flat_map(|i| value_lines(i))
+            .collect();
+        let cut = mine
+            .iter()
+            .skip(shown)
+            .filter(|i| value_lines(i).next().is_some())
+            .count();
+        if cut > 0 {
+            trace.push(format!(
+                "\u{2026} values of {cut} more issues omitted (see raw_log)"
+            ));
+        }
+        for &c in &owners.sets[set] {
+            by_case[c].entries.push((first, entry.clone()));
+            by_case[c].trace.extend_from_slice(&trace);
+            if !unsure {
+                by_case[c].cover(mine[0]);
+            }
+        }
+    }
+    by_case
+}
+
+/// Give each Swift Testing failure every issue the log recorded for it, and
+/// list issues the xunit file does not know as rows of their own.
+///
+/// `cases` is `None` without a usable xunit file. With one, a test it does
+/// not list is added only if the log also says it failed: a test can print
+/// the text of an issue line.
+fn add_issues(
+    report: &mut TestReport,
+    issues: &[Issue],
+    cases: Option<&[XmlCase]>,
+    failed: &HashSet<String>,
+) {
+    let owners = Owners::new(issues, cases.unwrap_or_default());
+    let mut rows: HashMap<String, usize> = HashMap::new();
+    for (at, row) in report.failures.iter().enumerate() {
+        rows.entry(row.id.clone()).or_insert(at);
+    }
+    for (case, mine) in owners
+        .index
+        .cases
+        .iter()
+        .zip(issues_by_case(issues, &owners))
+    {
+        let Some(&at) = rows.get(&case.id) else {
+            continue;
+        };
+        // Nothing in the log: still list each xunit failure.
+        if !mine.entries.is_empty() || case.msgs.len() > 1 {
+            mine.into_row(case, &mut report.failures[at]);
+        }
+    }
+    let unowned = issues
+        .iter()
+        .zip(&owners.of)
+        .filter(|(issue, set)| set.is_none() && (cases.is_none() || failed.contains(&issue.name)))
+        .map(|(issue, _)| issue);
+    add_unowned_issues(report, unowned);
+}
+
+fn add_unowned_issues<'a>(report: &mut TestReport, issues: impl Iterator<Item = &'a Issue>) {
+    let mut names: Vec<Vec<&Issue>> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    for issue in issues {
+        let i = *at.entry(&issue.name).or_insert_with(|| {
+            names.push(Vec::new());
+            names.len() - 1
+        });
+        names[i].push(issue);
+    }
+    for mine in names {
+        let row = add_row(report, &mine[0].name);
+        let row = &mut report.failures[row];
         write_entries(
             row,
-            mine()
+            mine.iter()
                 .map(|i| Entry {
                     loc: i.loc.clone(),
                     text: issue_text(i),
                 })
                 .collect(),
         );
-        row.trace = mine().flat_map(|i| value_lines(i)).collect();
+        row.trace = mine.iter().flat_map(|i| value_lines(i)).collect();
     }
+}
+
+/// Names the log reports as failed, tests and suites.
+fn failed_names(streams: &[&str]) -> HashSet<String> {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    let re = RE.get_or_init(|| {
+        Regex::new(r"(?m)^\S+ +(?:Test|Suite) (?P<name>.+?)(?: with \d+ test cases)? failed after ")
+            .unwrap()
+    });
+    streams
+        .iter()
+        .flat_map(|s| {
+            re.captures_iter(&crate::ladder::strip_ansi(s))
+                .map(|c| c["name"].to_string())
+                .collect::<Vec<_>>()
+        })
+        .collect()
 }
 
 /// SwiftPM's line for a test process that died.
@@ -523,30 +841,36 @@ fn fatal_loc(fatal: &[String]) -> Option<String> {
 }
 
 fn add_xctest_crashes(report: &mut TestReport, cases: &[Case], signals: &[Signal]) {
-    let unfinished = || cases.iter().filter(|c| c.outcome.is_none());
+    let unfinished: Vec<&Case> = cases.iter().filter(|c| c.outcome.is_none()).collect();
     // (test, signal code, the process held other tests too)
     let mut crashed: Vec<(String, Option<&str>, bool)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut add = |test: &str, code, shared| {
+        if seen.insert(test.to_string()) {
+            crashed.push((test.to_string(), code, shared));
+        }
+    };
+    let mut whole_process = false;
     for signal in signals.iter().filter(|s| !s.is_swift_testing()) {
         let code = Some(signal.code.as_str());
         match signal.xctest_case() {
-            Some(test) => crashed.push((test, code, false)),
-            None if unfinished().next().is_none() => {
-                crashed.push(("(crash)".into(), code, true));
+            Some(test) => add(&test, code, false),
+            None if unfinished.is_empty() => add("(crash)", code, true),
+            None if !whole_process => {
+                whole_process = true;
+                unfinished.iter().for_each(|c| add(&c.test, code, true));
             }
-            None => crashed.extend(unfinished().map(|c| (c.test.clone(), code, true))),
+            None => {}
         }
     }
-    for case in unfinished() {
-        if !crashed.iter().any(|(test, ..)| *test == case.test) {
-            crashed.push((case.test.clone(), None, false));
-        }
+    unfinished.iter().for_each(|c| add(&c.test, None, false));
+    let mut outputs: HashMap<&str, &[String]> = HashMap::new();
+    for case in cases {
+        outputs.entry(&case.test).or_insert(&case.output);
     }
+    let mut rows = TestIndex::new(report.failures.iter().map(|f| f.id.as_str()));
     for (test, code, shared) in crashed {
-        let output = cases
-            .iter()
-            .find(|c| c.test == test)
-            .map(|c| c.output.as_slice())
-            .unwrap_or_default();
+        let output = outputs.get(test.as_str()).copied().unwrap_or_default();
         let fatal = super::xctest_log::fatal_lines(output.iter().map(String::as_str));
         let mut parts = Vec::new();
         if !fatal.is_empty() {
@@ -559,11 +883,11 @@ fn add_xctest_crashes(report: &mut TestReport, cases: &[Case], signals: &[Signal
         if shared {
             parts.push("later XCTest tests did not run".to_string());
         }
-        let at = report
-            .failures
-            .iter()
-            .position(|f| super::xctest_log::names_test(&f.id, &test))
-            .unwrap_or_else(|| add_row(report, &test));
+        let at = rows.find(&test).first().copied().unwrap_or_else(|| {
+            let at = add_row(report, &test);
+            rows.add(at, &test);
+            at
+        });
         let row = &mut report.failures[at];
         if super::xctest_log::is_placeholder(&row.msg) {
             row.msg = parts.join("; ");
@@ -641,14 +965,17 @@ fn add_swift_testing_crash(
         .iter()
         .flat_map(|s| swift_testing_events(s))
         .collect();
-    let mut open: Vec<&str> = Vec::new();
+    let mut started: Vec<Option<&str>> = Vec::new();
+    let mut running: HashMap<&str, Vec<usize>> = HashMap::new();
     for (name, what) in &events {
         if what == "started" {
-            open.push(name);
-        } else if let Some(at) = open.iter().position(|n| n == name) {
-            open.remove(at);
+            running.entry(name).or_default().push(started.len());
+            started.push(Some(name));
+        } else if let Some(at) = running.get_mut(name.as_str()).and_then(Vec::pop) {
+            started[at] = None;
         }
     }
+    let mut open: Vec<&str> = started.into_iter().flatten().collect();
     if !open.is_empty() {
         let more = open.len().saturating_sub(MAX_NAMES);
         open.truncate(MAX_NAMES);
@@ -1044,8 +1371,9 @@ mod tests {
         // equal: both candidate lines are shown, neither is claimed.
         for id in ["LibTests.shownA()", "LibTests.shownB()"] {
             let f = row(&r, id);
-            assert!(f.msg.contains("More.swift:10:5"), "{}", f.msg);
-            assert!(f.msg.contains("More.swift:14:5"), "{}", f.msg);
+            assert!(f.loc.starts_with("one of "), "{}", f.loc);
+            assert!(f.loc.contains("More.swift:10:5"), "{}", f.loc);
+            assert!(f.loc.contains("More.swift:14:5"), "{}", f.loc);
         }
         let multi = row(&r, "LibTests.Y.testMultiline");
         assert!(text_of(multi).contains("line one"), "{}", text_of(multi));
@@ -1134,6 +1462,163 @@ mod tests {
             out.passthrough_stdout.as_deref(),
             Some("something the test printed before exit(3)\n")
         );
+    }
+
+    /// A failed run with the given Swift Testing xunit cases and log.
+    fn swift_testing_run(cases: &[(&str, &str, &str)], log: &str) -> TestReport {
+        use std::os::unix::process::ExitStatusExt;
+        let prepared = SwiftTest.prepare(argv(&["swift", "test"]));
+        let path = prepared.artifact_path().unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let xml: String = cases
+            .iter()
+            .map(|(class, name, msg)| {
+                let msg = msg.replace('"', "&quot;");
+                format!(r#"<testcase classname="{class}" name="{name}" time="0.001"><failure message="{msg}"/></testcase>"#)
+            })
+            .collect();
+        std::fs::write(
+            swift_testing_sibling(&path),
+            format!(r#"<testsuites><testsuite name="T" time="0.1">{xml}</testsuite></testsuites>"#),
+        )
+        .unwrap();
+        let cap = Captured {
+            stdout: log.into(),
+            stderr: String::new(),
+            status: std::process::ExitStatus::from_raw(1 << 8),
+        };
+        tests_of(SwiftTest.parse(&cap, &prepared).unwrap())
+    }
+
+    /// The log lines of one failing test with one issue.
+    fn issue_log(name: &str, loc: &str, msg: &str) -> String {
+        format!("✘ Test {name} recorded an issue at {loc}: {msg}\n✘ Test {name} failed after 0.001 seconds with 1 issue.\n")
+    }
+
+    #[test]
+    fn a_tab_in_the_message_invents_no_row() {
+        let r = tests_of(recorded("multiline"));
+        assert_counts_match_rows(&r);
+        assert!(
+            !r.failures.iter().any(|f| f.id == "q()"),
+            "{:#?}",
+            r.failures
+        );
+        for id in ["LibTests.A.q()", "LibTests.B.q()"] {
+            let loc = &row(&r, id).loc;
+            assert!(loc.starts_with("one of "), "{loc}");
+            assert!(loc.contains("Review.swift:10:6"), "{loc}");
+            assert!(loc.contains("Review.swift:16:6"), "{loc}");
+        }
+    }
+
+    #[test]
+    fn swift_text_after_a_blank_line_is_listed() {
+        let r = tests_of(recorded("multiline"));
+        let has = |id: &str, want: &str| {
+            let text = text_of(row(&r, id));
+            assert!(text.contains(want), "{id} lacks {want}: {text}");
+        };
+        has("LibTests.blankRecord()", "AM4");
+        has("LibTests.blankThrow()", "ERRLINE3");
+        // The second value of the comparison follows a blank line.
+        has("LibTests.blankValues()", "\"a\\nb\\n\\nd\" → \"a");
+        has("LibTests.Z.testBlankFail", "XB4");
+        has("LibTests.Z.testBlankThrow", "ERRLINE3");
+    }
+
+    #[test]
+    fn an_unknown_name_with_different_text_adds_no_row() {
+        // Same name in two suites, text the xunit file words differently.
+        let log = issue_log("q()", "T.swift:4:1", "Caught error: LOG");
+        let r = swift_testing_run(
+            &[
+                ("M.A", "q()", "Caught error: XML (error)"),
+                ("M.B", "q()", "Caught error: XML (error)"),
+            ],
+            &log,
+        );
+        assert_eq!(r.failures.len(), 2, "{:#?}", r.failures);
+        for id in ["M.A.q()", "M.B.q()"] {
+            let f = row(&r, id);
+            assert_eq!(f.loc, "T.swift:4:1");
+            assert!(f.msg.contains("one of 2 candidate tests"), "{}", f.msg);
+            assert!(f.msg.contains("Caught error: XML"), "{}", f.msg);
+        }
+    }
+
+    #[test]
+    fn a_display_name_with_different_text_adds_no_row() {
+        let log = issue_log("\"shown\"", "T.swift:4:1", "Caught error: LOG");
+        let r = swift_testing_run(&[("M", "a()", "Caught error: XML (error)")], &log);
+        assert_eq!(r.failures.len(), 1, "{:#?}", r.failures);
+        let f = row(&r, "M.a()");
+        assert_eq!(f.loc, "T.swift:4:1");
+        assert!(f.msg.contains("Caught error: LOG"), "{}", f.msg);
+    }
+
+    #[test]
+    fn printed_issue_text_is_not_a_failure() {
+        // A passing test printing an issue line: no result line says it failed.
+        let log = format!(
+            "✘ Test fake() recorded an issue at Fake.swift:1:1: spoof\n{}",
+            issue_log("real()", "T.swift:4:1", "Expectation failed: x")
+        );
+        let r = swift_testing_run(&[("M", "real()", "Expectation failed: x (error)")], &log);
+        assert_eq!(r.failures.len(), 1, "{:#?}", r.failures);
+    }
+
+    #[test]
+    fn a_suite_issue_the_xunit_file_does_not_list_is_kept() {
+        let log = "✘ Suite S recorded an issue at T.swift:2:1: Caught error: setup\n✘ Suite S failed after 0.001 seconds with 1 issue.\n";
+        let r = swift_testing_run(&[("M", "real()", "Expectation failed: x (error)")], log);
+        assert!(r.failures.iter().any(|f| f.id == "S"), "{:#?}", r.failures);
+    }
+
+    #[test]
+    fn a_thrown_error_followed_by_output_is_cut_with_a_marker() {
+        let mut log = "✘ Test a() recorded an issue at T.swift:4:1: Caught error: E1\n".to_string();
+        (0..50).for_each(|i| log.push_str(&format!("printed {i}\n")));
+        log.push_str("✘ Test a() failed after 0.001 seconds with 1 issue.\n");
+        let r = swift_testing_run(&[("M", "a()", "Caught error: E1 (error)")], &log);
+        let f = row(&r, "M.a()");
+        assert!(f.msg.contains("+42 lines omitted"), "{}", f.msg);
+        assert!(!f.msg.contains("printed 20"), "{}", f.msg);
+    }
+
+    #[test]
+    fn value_lines_that_only_restate_the_message_are_dropped() {
+        let r = tests_of(recorded("issues"));
+        let all: Vec<&String> = r.failures.iter().flat_map(|f| &f.trace).collect();
+        for restated in ["i == 1 → false", "n == 1 → false", "false → ()"] {
+            assert!(!all.iter().any(|l| l.ends_with(restated)), "{all:?}");
+        }
+        assert!(all.iter().any(|l| l.ends_with("i → 2")), "{all:?}");
+    }
+
+    #[test]
+    fn many_equal_messages_give_each_case_one_capped_entry() {
+        let names: Vec<String> = (0..300).map(|i| format!("f{i}()")).collect();
+        let cases: Vec<(&str, &str, &str)> = names
+            .iter()
+            .map(|n| ("M", n.as_str(), "Expectation failed: x (error)"))
+            .collect();
+        let log: String = (0..300)
+            .map(|i| {
+                issue_log(
+                    &format!("\"case {i}\""),
+                    &format!("T.swift:{i}:5"),
+                    "Expectation failed: x",
+                )
+            })
+            .collect();
+        let r = swift_testing_run(&cases, &log);
+        assert_eq!(r.failures.len(), 300);
+        let f = &r.failures[0];
+        assert!(f.loc.contains("+297 more"), "{}", f.loc);
+        assert!(f.loc.len() + f.msg.len() < 150, "{f:?}");
+        // No issue printed a value, so there is nothing to mark as cut.
+        assert!(f.trace.is_empty(), "{f:?}");
     }
 
     #[test]

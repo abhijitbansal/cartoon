@@ -12,10 +12,13 @@
 //! `recorded an issue` lines, and the lines a crashing process leaves.
 use super::report::Failure;
 use regex::Regex;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// Most assertions listed in one failure's `msg`.
 const MAX_ASSERTIONS: usize = 10;
+/// Most distinct messages of one test searched for a partial match.
+const MAX_PARTIAL_MATCHES: usize = 100;
 /// Most lines kept from a multi-line message, issue detail or crash output.
 const MAX_BLOCK_LINES: usize = 8;
 
@@ -81,6 +84,7 @@ fn log_failures(text: &str) -> Vec<LogFailure> {
     let text = crate::ladder::strip_ansi(text);
     let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
     let mut out: Vec<LogFailure> = Vec::new();
+    let mut seen = HashSet::new();
     for (i, line) in lines.iter().enumerate() {
         let Some(c) = failure_regex().captures(line) else {
             continue;
@@ -93,17 +97,15 @@ fn log_failures(text: &str) -> Vec<LogFailure> {
         let loc = format!("{}:{}", &c["file"], &c["line"]);
         let msg = c["msg"].trim().to_string();
         // A retried test or a second destination repeats the same line.
-        if out
-            .iter()
-            .any(|f| f.test == test && f.loc == loc && f.msg == msg)
-        {
+        if !seen.insert((test.clone(), loc.clone(), msg.clone())) {
             continue;
         }
         let more = capped(
             lines[i + 1..]
                 .iter()
                 .copied()
-                .take_while(|l| !l.is_empty() && !is_runner_line(l)),
+                .take_while(|l| !is_runner_line(l))
+                .filter(|l| !l.is_empty()),
         );
         out.push(LogFailure {
             test,
@@ -121,20 +123,129 @@ fn normalise_id(id: &str) -> String {
     id.replace('/', ".").trim_end_matches("()").to_string()
 }
 
-/// The same test, allowing one side to carry a module prefix the other
-/// lacks (`Class.method` vs `Module.Class.method`).
-fn same_test(a: &str, b: &str) -> bool {
-    a == b || a.ends_with(&format!(".{b}")) || b.ends_with(&format!(".{a}"))
+/// Test names, found by either form without comparing every pair: one side
+/// may carry a module prefix the other lacks (`Class.method` vs
+/// `Module.Class.method`).
+#[derive(Default)]
+pub struct TestIndex {
+    names: HashMap<String, Vec<usize>>,
+    /// Every name under each of its shorter dot suffixes.
+    suffixes: HashMap<String, Vec<usize>>,
 }
 
-/// Whether `id` (xunit or xcresult form) names the log's `test`.
-pub fn names_test(id: &str, test: &str) -> bool {
-    same_test(&normalise_id(id), test)
+/// `a.b.c` gives `b.c` and `c`.
+fn dot_suffixes(name: &str) -> impl Iterator<Item = &str> {
+    name.match_indices('.').map(|(at, _)| &name[at + 1..])
+}
+
+impl TestIndex {
+    pub fn new<'a>(names: impl Iterator<Item = &'a str>) -> Self {
+        let mut index = TestIndex::default();
+        names.enumerate().for_each(|(at, name)| index.add(at, name));
+        index
+    }
+
+    pub fn add(&mut self, at: usize, name: &str) {
+        let name = normalise_id(name);
+        for suffix in dot_suffixes(&name) {
+            self.suffixes
+                .entry(suffix.to_string())
+                .or_default()
+                .push(at);
+        }
+        self.names.entry(name).or_default().push(at);
+    }
+
+    /// The positions naming the same test as `name`, in order.
+    pub fn find(&self, name: &str) -> Vec<usize> {
+        let name = normalise_id(name);
+        let exact = std::iter::once(name.as_str()).chain(dot_suffixes(&name));
+        let mut found: Vec<usize> = exact
+            .filter_map(|n| self.names.get(n))
+            .chain(self.suffixes.get(&name))
+            .flatten()
+            .copied()
+            .collect();
+        found.sort_unstable();
+        found.dedup();
+        found
+    }
+}
+
+/// The log lines of one test.
+struct Hits<'a> {
+    all: Vec<usize>,
+    /// The lines of each message, and how many rows have taken one.
+    by_msg: HashMap<&'a str, (Vec<usize>, usize)>,
+    /// The messages in log order.
+    msgs: Vec<&'a str>,
+    /// The `msg` and trace of a placeholder row, built once.
+    joined: Option<(String, Vec<String>)>,
+}
+
+impl<'a> Hits<'a> {
+    fn new(all: Vec<usize>, lines: &'a [LogFailure]) -> Self {
+        let mut by_msg: HashMap<&str, (Vec<usize>, usize)> = HashMap::new();
+        let mut msgs = Vec::new();
+        for &i in &all {
+            let msg = lines[i].msg.as_str();
+            let entry = by_msg.entry(msg).or_default();
+            if entry.0.is_empty() {
+                msgs.push(msg);
+            }
+            entry.0.push(i);
+        }
+        Hits {
+            all,
+            by_msg,
+            msgs,
+            joined: None,
+        }
+    }
+
+    /// The line saying what `msg` says: the same message, else the longest
+    /// part of it, unused lines first. A line already used beats a line with
+    /// another message.
+    fn take(&mut self, msg: &str) -> Option<usize> {
+        let key = match self.by_msg.get_key_value(msg) {
+            Some((key, _)) => *key,
+            None => self
+                .msgs
+                .iter()
+                .take(MAX_PARTIAL_MATCHES)
+                .copied()
+                .filter(|m| !m.is_empty() && msg.contains(m))
+                .max_by_key(|m| {
+                    let (lines, used) = &self.by_msg[m];
+                    (*used < lines.len(), m.len())
+                })?,
+        };
+        let (lines, used) = self.by_msg.get_mut(key)?;
+        let line = lines.get(*used).or(lines.last()).copied();
+        *used += 1;
+        line
+    }
 }
 
 /// A message SwiftPM writes when it has none (`message="failed"`).
 pub fn is_placeholder(msg: &str) -> bool {
     matches!(msg.trim(), "" | "failed" | "failure")
+}
+
+/// What the log lines `all` of one test give a row with no message.
+fn placeholder_text(all: &[usize], lines: &[LogFailure]) -> (String, Vec<String>) {
+    let shown = &all[..all.len().min(MAX_ASSERTIONS)];
+    let mut trace: Vec<String> = shown.iter().flat_map(|&i| lines[i].more.clone()).collect();
+    let cut = all[shown.len()..]
+        .iter()
+        .filter(|&&i| !lines[i].more.is_empty())
+        .count();
+    if cut > 0 {
+        trace.push(format!(
+            "\u{2026} text of {cut} more assertions omitted (see raw_log)"
+        ));
+    }
+    (joined_assertions(all.iter().map(|&i| &lines[i])), trace)
 }
 
 /// Fill each failure's empty `loc` and empty or placeholder `msg` from the
@@ -150,32 +261,27 @@ pub fn fill_from_log(failures: &mut [Failure], text: &str) {
         return;
     }
     let lines = log_failures(text);
-    let mut used = vec![false; lines.len()];
+    let index = TestIndex::new(lines.iter().map(|l| l.test.as_str()));
+    let mut tests: HashMap<String, Hits> = HashMap::new();
     for f in failures.iter_mut() {
-        let id = normalise_id(&f.id);
-        let hits: Vec<usize> = (0..lines.len())
-            .filter(|&i| same_test(&id, &lines[i].test))
-            .collect();
-        let Some(&first) = hits.first() else {
+        let hits = tests
+            .entry(normalise_id(&f.id))
+            .or_insert_with_key(|id| Hits::new(index.find(id), &lines));
+        let Some(&first) = hits.all.first() else {
             continue;
         };
         if is_placeholder(&f.msg) {
             if f.loc.is_empty() {
                 f.loc = lines[first].loc.clone();
             }
-            f.msg = joined_assertions(hits.iter().map(|&i| &lines[i]));
-            f.trace
-                .extend(hits.iter().flat_map(|&i| lines[i].more.clone()));
+            let (msg, trace) = hits
+                .joined
+                .get_or_insert_with(|| placeholder_text(&hits.all, &lines));
+            f.msg = msg.clone();
+            f.trace.extend_from_slice(trace);
         } else if f.loc.is_empty() {
-            let same = |i: &&usize| !used[**i] && f.msg.contains(lines[**i].msg.as_str());
-            let best = hits
-                .iter()
-                .filter(same)
-                .max_by_key(|&&i| lines[i].msg.len())
-                .copied()
-                .unwrap_or(first);
-            used[best] = true;
-            f.loc = lines[best].loc.clone();
+            let line = hits.take(&f.msg).unwrap_or(first);
+            f.loc = lines[line].loc.clone();
         }
     }
 }
@@ -231,6 +337,7 @@ pub fn cases(text: &str) -> Vec<Case> {
     let text = crate::ladder::strip_ansi(text);
     let lines: Vec<&str> = text.lines().map(str::trim_end).collect();
     let mut out: Vec<Case> = Vec::new();
+    let mut positions: HashMap<String, usize> = HashMap::new();
     for (i, line) in lines.iter().enumerate() {
         let Some(c) = case_regex().captures(line) else {
             continue;
@@ -240,9 +347,9 @@ pub fn cases(text: &str) -> Vec<Case> {
             (_, _, Some(t)) => t.as_str().to_string(),
             _ => continue,
         };
-        let at = out.iter().position(|k| k.test == test).unwrap_or_else(|| {
+        let at = *positions.entry(test).or_insert_with_key(|test| {
             out.push(Case {
-                test,
+                test: test.clone(),
                 outcome: None,
                 output: Vec::new(),
             });
@@ -307,12 +414,20 @@ pub fn issues(text: &str) -> Vec<Issue> {
         else {
             continue;
         };
+        let get = |name: &str| c.name(name).map(|m| m.as_str().to_string());
+        // A thrown error's later lines are printed unindented.
+        let thrown = get("msg").is_some_and(|m| m.starts_with("Caught error"));
         let details = lines[i + 1..]
             .iter()
-            .take_while(|l| l.starts_with('↳') || l.starts_with(char::is_whitespace))
+            .take_while(|l| {
+                !is_runner_line(l)
+                    && (thrown
+                        || l.is_empty()
+                        || l.starts_with('↳')
+                        || l.starts_with(char::is_whitespace))
+            })
             .map(|l| l.trim_start_matches('↳').trim())
             .filter(|l| !l.is_empty());
-        let get = |name: &str| c.name(name).map(|m| m.as_str().to_string());
         out.push(Issue {
             name: get("name").unwrap_or_default(),
             args: get("args"),
@@ -342,7 +457,8 @@ pub fn fatal_lines<'a>(lines: impl Iterator<Item = &'a str>) -> Vec<String> {
     capped(
         lines
             .skip_while(|l| !is_fatal_line(l))
-            .take_while(|l| !l.is_empty() && !is_runner_line(l)),
+            .take_while(|l| !is_runner_line(l))
+            .filter(|l| !l.is_empty()),
     )
 }
 
@@ -467,6 +583,40 @@ Test Case '-[M.C testMulti]' failed (0.001 seconds).
         assert_eq!(fs[0].msg, "XCTAssertEqual failed: second");
         assert_eq!(fs[1].msg, "XCTAssertEqual failed: first");
         assert!(fs.iter().all(|f| f.trace.is_empty()));
+    }
+
+    #[test]
+    fn a_repeated_message_reuses_its_own_line() {
+        // Two destinations: both rows say the same, the log line is one.
+        let mut fs = vec![
+            failure("M.C/testMulti()", "", "XCTAssertEqual failed: second"),
+            failure("M.C/testMulti()", "", "XCTAssertEqual failed: second"),
+        ];
+        fill_from_log(&mut fs, THREE);
+        assert_eq!(fs[0].loc, "/p/T.swift:2");
+        assert_eq!(fs[1].loc, "/p/T.swift:2");
+    }
+
+    #[test]
+    fn every_placeholder_row_of_one_test_gets_the_same_text() {
+        let log = "/p/T.swift:1: error: -[M.C testA] : failed - one\ntwo\n";
+        let row = || failure("M.C.testA", "", "failed");
+        let mut fs = vec![row(), row()];
+        fill_from_log(&mut fs, log);
+        for f in &fs {
+            assert_eq!(f.msg, "failed - one");
+            assert_eq!(f.trace, vec!["two"]);
+        }
+    }
+
+    #[test]
+    fn text_after_a_blank_line_is_kept() {
+        let log = "/p/T.swift:1: error: -[M.C testA] : failed - one\n\nthree\nTest Case '-[M.C testA]' failed (0.1 seconds).\n";
+        let mut fs = vec![failure("M.C.testA", "", "failed")];
+        fill_from_log(&mut fs, log);
+        assert_eq!(fs[0].trace, vec!["three"]);
+        let fatal = fatal_lines("x.swift:1: Fatal error: SC1\n\nSC3 detail\n".lines());
+        assert_eq!(fatal, vec!["x.swift:1: Fatal error: SC1", "SC3 detail"]);
     }
 
     #[test]
