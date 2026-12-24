@@ -2,6 +2,8 @@
 
 Your coding agent gets the failing test, plus file:line where the tool reports one, from xcodebuild, swift test, pytest or cargo test — not a wall of log. Exit code and full log kept.
 
+[Site](https://abhijitbansal.github.io/cartoon/) · [More projects](https://abhijitbansal.com)
+
 ## Before and after
 
 Illustrative (hand-written to show the shape, not captured from one run). An
