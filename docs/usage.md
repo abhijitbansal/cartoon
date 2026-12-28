@@ -145,8 +145,10 @@ output, not the report.
 `cartoon --max-tokens N <cmd>` (or `CARTOON_MAX_TOKENS=N`, or `max_tokens`
 in config) guarantees no result exceeds N tokens: the head and tail are kept
 in whole lines and the middle is replaced by one marker that is itself a
-ready-to-run `cartoon logs grep` command. Opt-in, because with a ceiling set
-even passthrough output may be cut. That is the point. The raw log is
+`cartoon logs grep` command: put your search in place of `<pattern>`. stdout
+and stderr may each use half of N, and one that needs less leaves the rest to
+the other, so a short error stays whole beside a huge log. Opt-in, because
+with a ceiling set even passthrough output may be cut. That is the point. The raw log is
 archived as always.
 
 ## `cartoon last` and `cartoon diff`: the edit, run, fix loop

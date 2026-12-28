@@ -184,6 +184,19 @@ fn max_tokens_budgets_stderr_too() {
 }
 
 #[test]
+fn max_tokens_keeps_a_short_error_beside_a_huge_stdout() {
+    let state = tempfile::tempdir().unwrap();
+    let script = "seq 1 5000; echo 'error: build failed' >&2";
+    let a = cartoon(state.path())
+        .args(["--max-tokens", "150", "sh", "-c", script])
+        .assert()
+        .success();
+    let (out, err) = out_of(&a);
+    assert_eq!(err, "error: build failed\n");
+    assert!(out.contains("omitted"), "{out}");
+}
+
+#[test]
 fn stderr_goes_through_the_ladder() {
     let state = tempfile::tempdir().unwrap();
     let a = cartoon(state.path())
