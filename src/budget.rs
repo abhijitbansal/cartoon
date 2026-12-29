@@ -43,9 +43,10 @@ pub fn is_error_line(line: &str) -> bool {
     .any(|k| l.contains(k))
 }
 
-/// Cap stdout and stderr TOGETHER at `max` tokens. Each stream keeps a
-/// share of the ceiling proportional to its size, so the sum stays under
-/// the ceiling. Identity when both fit.
+/// Cap stdout and stderr TOGETHER at `max` tokens. Each may use half of the
+/// ceiling; one that needs less leaves the rest to the other. A share by
+/// size would round a short stderr down to nothing beside a huge stdout, and
+/// that is often the reason a run failed. Identity when both fit.
 pub fn cap_streams(
     out: &str,
     err: &str,
@@ -64,16 +65,14 @@ pub fn cap_streams(
     if t_out == 0 {
         return (out.to_string(), cap_tokens(err, max, tokenizer, run_id));
     }
-    // A stream that fits in its proportional share keeps everything and
-    // donates the rest to the other one.
-    let err_share = max * t_err / (t_out + t_err);
-    let (out_budget, err_budget) = if t_err <= err_share {
-        (max - t_err, t_err)
-    } else if t_out <= max - err_share {
-        (t_out, max - t_out)
+    let err_budget = if t_err <= max / 2 {
+        t_err
+    } else if t_out <= max / 2 {
+        max - t_out
     } else {
-        (max - err_share, err_share)
+        max / 2
     };
+    let out_budget = max - err_budget;
     (
         cap_tokens(out, out_budget, tokenizer, run_id),
         cap_tokens(err, err_budget, tokenizer, run_id),
@@ -100,7 +99,7 @@ pub fn cap_tokens(text: &str, max: usize, tokenizer: &str, run_id: Option<&str>)
             "  (omitted {k} lines to stay under --max-tokens {max}; cartoon logs grep <pattern> {sel} -C 2)\n"
         )
     };
-    let short = |k: usize| format!("  (omitted {k} lines; cartoon logs grep {sel})\n");
+    let short = |k: usize| format!("  (omitted {k} lines; cartoon logs grep <pattern> {sel})\n");
     let tiny = |k: usize| format!("(+{k} lines)\n");
     let styles: [&dyn Fn(usize) -> String; 3] = [&full, &short, &tiny];
     let Some((marker_for, mcost)) = styles
@@ -290,11 +289,173 @@ mod tests {
             "FAILED tests/test_x.py::test_y",
             "error[E0425]: cannot find value",
             "java.lang.NullPointerException",
+            "  npm ERR! errno 1",
+            "fatal: not a git repository",
+            "segfault at 0 ip 0000",
+            "Aborted (core dumped)",
         ] {
             assert!(is_error_line(l), "{l}");
         }
         for l in ["step 3 compiled", "Downloading crates", "test result: ok"] {
             assert!(!is_error_line(l), "{l}");
+        }
+    }
+
+    /// `n` lines of 20 bytes (5 approx tokens each); `errors` picks which.
+    fn rows(n: usize, errors: impl Fn(usize) -> bool) -> Vec<String> {
+        (0..n)
+            .map(|i| {
+                let kind = if errors(i) { "error" } else { "plain" };
+                format!("row {i:03} {kind} ......\n")
+            })
+            .collect()
+    }
+
+    /// The expected cut: the kept ranges, one full marker in every gap.
+    fn kept(lines: &[String], max: usize, ranges: &[std::ops::Range<usize>]) -> String {
+        let mut out = String::new();
+        let mut at = 0;
+        for r in ranges {
+            if r.start > at {
+                out += &format!(
+                    "  (omitted {} lines to stay under --max-tokens {max}; cartoon logs grep <pattern> --last -C 2)\n",
+                    r.start - at
+                );
+            }
+            out += &lines[r.clone()].concat();
+            at = r.end;
+        }
+        out
+    }
+
+    #[test]
+    fn cap_spends_the_ceiling_on_errors_then_head_and_tail() {
+        let one = rows(40, |i| i == 20);
+        let late = rows(40, |i| i == 38);
+        let all = rows(100, |_| true);
+        for (lines, max, ranges) in [
+            // the error with a line of context
+            (&one, 150, vec![0..8, 19..22, 35..40]),
+            // an error the tail walks through costs the tail nothing
+            (&late, 150, vec![0..8, 32..40]),
+            // context does not fit the error share: the line alone
+            (&one, 100, vec![0..4, 20..21, 37..40]),
+            // nothing but errors: they take half, the tail survives
+            (&all, 150, vec![0..12, 96..100]),
+        ] {
+            let out = cap_tokens(&lines.concat(), max, "approx", None);
+            assert_eq!(out, kept(lines, max, &ranges), "max={max}");
+        }
+    }
+
+    #[test]
+    fn cap_keeps_a_later_error_after_one_too_big_to_keep() {
+        let mut lines = rows(40, |i| i == 30);
+        lines[10] = format!("error {}\n", "x".repeat(2000));
+        let out = cap_tokens(&lines.concat(), 150, "approx", None);
+        assert!(out.contains("row 030 error"), "{out}");
+    }
+
+    #[test]
+    fn cap_cuts_only_past_the_ceiling() {
+        let text = "0123456789abcde\n".repeat(10); // 40 approx tokens
+        assert_eq!(cap_tokens(&text, 40, "approx", None), text);
+        assert_ne!(cap_tokens(&text, 39, "approx", None), text);
+    }
+
+    #[test]
+    fn marker_is_the_most_helpful_that_leaves_room() {
+        let text = rows(100, |_| false).concat();
+        // (ceiling, what the marker in the output says)
+        for (max, says) in [
+            (4, "(+100 lines)\n"), // fits only without room to spare
+            (29, "(+"),
+            (30, "lines; cartoon logs grep <pattern> --last)"),
+            (47, "lines; cartoon logs grep <pattern> --last)"),
+            (48, "to stay under --max-tokens 48;"),
+        ] {
+            let out = cap_tokens(&text, max, "approx", None);
+            assert!(out.contains(says), "max={max}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn cap_streams_gives_a_lone_stream_the_whole_ceiling() {
+        let text = rows(400, |_| false).concat();
+        let id = Some("20260905-1200-abcd");
+        let alone = cap_tokens(&text, 150, "o200k", id);
+        assert_eq!(
+            cap_streams(&text, "", 150, "o200k", id),
+            (alone.clone(), String::new())
+        );
+        assert_eq!(
+            cap_streams("", &text, 150, "o200k", id),
+            (String::new(), alone)
+        );
+    }
+
+    #[test]
+    fn cap_streams_halves_the_ceiling_and_passes_its_settings_on() {
+        let out: String = (0..400).map(|i| format!("out {i}\n")).collect();
+        let err: String = (0..2000).map(|i| format!("err {i}\n")).collect();
+        let id = "20260905-1200-abcd";
+        let (o, e) = cap_streams(&out, &err, 600, "o200k", Some(id));
+        let (n_out, n_err) = (estimate_tokens(&o, "o200k"), estimate_tokens(&e, "o200k"));
+        assert!(n_out + n_err <= 600, "{n_out} + {n_err}");
+        assert!(n_out > 200 && n_err > 200, "{n_out} vs {n_err}");
+        assert!(o.contains(id) && e.contains(id), "{o}{e}");
+        // each fits the ceiling alone, not the two together
+        let half = rows(100, |_| false).concat(); // 500 approx tokens
+        let (o, e) = cap_streams(&half, &half, 600, "approx", None);
+        let total = estimate_tokens(&o, "approx") + estimate_tokens(&e, "approx");
+        assert!(total <= 600, "{total}");
+    }
+
+    #[test]
+    fn cap_streams_keeps_a_small_stream_whole() {
+        let big = rows(2000, |_| false).concat();
+        let small = "error: build failed, see the log above\n";
+        let (_, e) = cap_streams(&big, small, 150, "approx", None);
+        assert_eq!(e, small, "small stderr");
+        let (o, _) = cap_streams(small, &big, 150, "approx", None);
+        assert_eq!(o, small, "small stdout");
+        // half of the ceiling is still whole; one line more is cut, not halved again
+        let half = rows(57, |_| false).concat(); // 300 approx tokens
+        assert_eq!(cap_streams(&big, &half, 600, "approx", None).1, half);
+        let over = rows(58, |_| false).concat();
+        let (_, e) = cap_streams(&big, &over, 600, "approx", None);
+        assert!(
+            e.contains("omitted") && estimate_tokens(&e, "approx") > 200,
+            "{e}"
+        );
+        // an error in the middle of a stream that is cut
+        let mut lines = rows(80, |_| false); // 400 approx tokens
+        lines[40] = "error: disk full\n".into();
+        let medium = lines.concat();
+        for (o, e) in [
+            cap_streams(&big, &medium, 600, "approx", None),
+            cap_streams(&medium, &big, 600, "approx", None),
+        ] {
+            assert!(o.contains("disk full") || e.contains("disk full"), "{o}{e}");
+            let total = estimate_tokens(&o, "approx") + estimate_tokens(&e, "approx");
+            assert!(total <= 600, "{total}");
+        }
+    }
+
+    #[test]
+    fn short_marker_command_greps_the_run() {
+        use crate::cli::{parse_mode, Cli, LogsQuery, Mode, RunSel};
+        use clap::Parser;
+        let text = rows(100, |_| false).concat();
+        let id = "20260905-1200-abcd";
+        for (run_id, want) in [(None, RunSel::Last), (Some(id), RunSel::Id(id.to_string()))] {
+            let out = cap_tokens(&text, 40, "approx", run_id);
+            let cmd = out.split("; ").nth(1).and_then(|s| s.split(')').next());
+            let cmd = cmd.unwrap_or_else(|| panic!("no short marker: {out}"));
+            match parse_mode(Cli::parse_from(cmd.split_whitespace())) {
+                Ok(Mode::Logs(LogsQuery::Grep { sel, .. })) => assert_eq!(sel, want, "{cmd}"),
+                other => panic!("`{cmd}` is not a grep of the run: {other:?}"),
+            }
         }
     }
 }
